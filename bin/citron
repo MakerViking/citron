@@ -5,7 +5,7 @@ require_relative '../lib/citron/sampling'
 
 model = nil
 limit = nil
-context_size = 262_144
+context_size = nil
 gpu_index = nil
 listen = false
 server_options = {}
@@ -34,8 +34,8 @@ parser = OptionParser.new do |opts|
     end
   end
   opts.on('--model PATH', 'Target GGUF (first shard, required)') { |path| model = path }
-  opts.on('--context-size N', Integer, 'Context capacity in tokens (default 262144)') { |n| context_size = n }
-  opts.on('--gpu INDEX', Integer, 'Vulkan GPU index (default: first RX 7900 XTX)') do |index|
+  opts.on('--context-size N', Integer, 'Context capacity in tokens (default: up to 262144, as much as fits in free VRAM)') { |n| context_size = n }
+  opts.on('--gpu INDEX', Integer, 'Vulkan GPU index (default: an RX 7900 XTX, else the first discrete AMD GPU)') do |index|
     raise OptionParser::InvalidArgument, 'GPU index must be nonnegative' if index.negative?
     gpu_index = index
   end
@@ -81,7 +81,7 @@ end
 abort "missing required option: --model PATH\n#{parser}" unless model
 abort parser.to_s unless ARGV.empty?
 abort '--max-output-tokens must be positive' if limit && !limit.positive?
-abort '--context-size must be positive' unless context_size.positive?
+abort '--context-size must be positive' if context_size && !context_size.positive?
 
 begin
   if listen

@@ -17,6 +17,11 @@ module Citron
     attr_reader :ple_input
 
     def self.prefill_batch(tokens, verifier: false, model: nil, capacity: nil, looped: nil)
+      # Without matrix cores (RDNA2) the packed-dot prompt kernels run fastest
+      # at 1024 on a 16K prompt (64: 1313, 256: 2056, 1024: 2824, 2048: 2639,
+      # 4096: 2382 tok/s on an RX 6900 XT). Batch 1024 also shares one
+      # workspace across layers, the smallest layout of any width.
+      return 1024 if !verifier && !looped && !Compute.matrix?
       return 32 if tokens < 4096
       # Leave room for the two extra passes' KV and recurrent state at 256K.
       return 128 if looped

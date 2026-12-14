@@ -1,5 +1,6 @@
 require_relative 'qwen4_prompt_graph'
 require_relative 'dflash2'
+require_relative 'fit'
 
 module Citron
   module Generation
@@ -12,7 +13,7 @@ module Citron
       start = clock
       model = GGUF.new(path)
       Compute.gpu_index = gpu_index
-      capacity = context_size || 262_144
+      capacity = context_size || fit_context(model, prefill_batch || Qwen4.prefill_batch(Fit::DEFAULT_CONTEXT, model: model, capacity: Fit::DEFAULT_CONTEXT, verifier: !!draft, looped: looped))
       validate_model(model, capacity)
       vocab = Vocab.open(path)
       ids = Vocab.tokens(vocab, sampling.format_prompt(text))
@@ -24,6 +25,15 @@ module Citron
       end
     ensure
       Vocab.close(vocab) if vocab
+    end
+
+    # Without --context-size, use the largest context whose device layout fits
+    # the VRAM the driver can still give us (upstream: always 262,144).
+    def fit_context(model, batch)
+      capacity, bytes, budget = Fit.context(model, batch)
+      warn 'context %d tokens (%.2f GiB of a %.2f GiB VRAM budget at prefill batch %d; set --context-size to override)' %
+        [capacity, bytes/1024.0**3, budget/1024.0**3, batch]
+      capacity
     end
 
     def validate_model(model, capacity)

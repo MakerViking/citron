@@ -349,7 +349,6 @@ module Citron
       if kernel.zero? && args.first == 31 && (grid = @pool_score_grids[args[1]])
         scores = args[1]
         slots = @partial_slots.fetch(scores)
-        warn "DEBUG scores slots=#{slots} first=#{first} count=#{count} blocks=#{@strides.fetch(scores)}" if ENV["CITRON_DEBUG_ATTN"]
         _,score_groups,score_args = grid
         (first...first+count).step(slots) do |start|
           n = [slots,first+count-start].min
@@ -435,10 +434,9 @@ module Citron
     RDNA2_GATED_BATCH = Integer(ENV.fetch('CITRON_RDNA2_GATED_BATCH','256'))
 
     def schedule_rdna2_attention(q, k, v, scratch, last, selected, tiles, heads, kvheads, merge)
-      warn "DEBUG attention tiles=#{tiles} heads=#{heads} kvheads=#{kvheads} batch=#{@batch} layer=#{@layer} topk=#{meta(%q(attention.indexer.top_k))}" if ENV["CITRON_DEBUG_ATTN"]
       if @batch >= RDNA2_GATED_BATCH
         params = [q,k,v,merge[3],last,selected,merge[2],heads,kvheads,@strides.fetch(selected)]
-        @prompt_dispatches << [prompt_kernel(ENV.fetch('CITRON_ATTN_SHADER','qwen4_sparse_dot4')),params.pack('L*').ljust(64,"\0"),[1,kvheads],@batch]
+        @prompt_dispatches << [prompt_kernel('qwen4_sparse_dot4'),params.pack('L*').ljust(64,"\0"),[1,kvheads],@batch]
         return
       end
       splits = (tiles+7)/8

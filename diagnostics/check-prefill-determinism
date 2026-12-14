@@ -1,0 +1,131 @@
+#!/usr/bin/env ruby
+# Replay the same batched prefill several times in one arena and require every
+# persistent state range (KV caches, pooled keys, convolution and recurrent
+# states) to be bit-identical after every batch. Reports the first batch and
+# state range that differ, which localizes a nondeterministic kernel.
+require 'optparse'
+require 'digest'
+require_relative '../lib/citron/qwen4'
+
+width = 256
+layers = 0..3
+repeat = 4
+tokens = 2304
+ids_path = nil
+schedule = nil
+parser = OptionParser.new do |opts|
+  opts.banner = "Usage: #{$0} [options] MODEL.gguf"
+  opts.on('--prefill-batch N', Integer, 'Prompt batch width (default 256)') { |n| width = n }
+  opts.on('--layers RANGE', 'Inclusive layer range (default 0..3)') do |r|
+    first, last = r.split('..').map { |v| Integer(v) }
+    layers = first..last
+  end
+  opts.on('--repeat N', Integer, 'Replays (default 4)') { |n| repeat = n }
+  opts.on('--tokens N', Integer, 'Prompt tokens, a multiple of the batch (default 2304)') { |n| tokens = n }
+  opts.on('--schedule LIST', Array, 'Segments: the batch width is one batch, any other N is N decode steps') { |l| schedule = l.map { |v| Integer(v) } }
+  opts.on('--ids FILE', 'int32 prompt ids (default: a periodic synthetic sequence)') { |f| ids_path = f }
+end
+parser.parse!
+abort parser.to_s unless ARGV.size == 1
+schedule ||= begin
+  abort 'tokens must be a multiple of the batch' unless (tokens % width).zero?
+  [width]*(tokens/width)
+end
+tokens = schedule.sum
+model = Citron::GGUF.new(ARGV.first)
+ids = ids_path ? File.binread(ids_path).unpack('l<*').first(tokens) : Array.new(tokens) { |i| 1000+127*(i%73) }
+abort 'not enough prompt ids' if ids.size < tokens
+reader = Citron::Qwen4Embedding.new(model)
+begin
+  vectors, ple = ids.map { |id| reader.next_token(id) }.transpose
+ensure
+  reader.close
+end
+# Compare the KV and pooled-key caches too, and scan their FP16 scales.
+module KVTransfers
+  attr_accessor :kv_ranges
+  def extra_transfer_ranges = super + @zero + (@kv_ranges || [])
+  def record_extra_schedules(ctx, previous, readback)
+    super
+    Citron::Compute.record_state_transfers(ctx, @zero + (@kv_ranges || []))
+  end
+end
+Citron::Graph.prepend(KVTransfers)
+nonfinite_halves = lambda do |bytes, q8|
+  halves = bytes.unpack('S<*')
+  # A Q8 head is 64 words of int8 codes and 4 words (8 FP16) of scales.
+  halves = halves.each_slice(136).flat_map { |head| head[128,8] || [] } if q8
+  halves.count { |h| (h >> 10) & 31 == 31 }
+end
+vk = Citron::Compute
+life = nil
+reference = []
+failures = 0
+begin
+  graph = Citron::Qwen4.new(model, layers, tokens+1, batch: width)
+  kv = graph.instance_variable_get(:@kv_layout).map { |offset,stride,ratio| [offset, (tokens+ratio)/ratio*stride] }
+  graph.kv_ranges = kv
+  ranges = graph.zero + kv
+  graph.run(resident: true) do |ctx, arena, device|
+    puts "#{device}: layers #{layers}, batch #{width}, #{tokens} tokens, #{graph.zero.size} state ranges, #{kv.size} KV caches"
+    chain = [ctx]
+    repeat.times do |run|
+      vk.write_state(arena, ranges, nil)
+      vk.check(vk.run_chain(chain, 1, vk::LOAD_STATE))
+      first_bad = nil
+      start = 0
+      schedule.each_with_index do |count,b|
+        range = (start...start+count)
+        start += count
+        steps = count == width ? [range] : range.map { |i| i..i }
+        steps.each do |step|
+          data = step.map { |i| vectors[i] }.join
+          arena[graph.input*4,data.bytesize] = data
+          if graph.ple_input
+            rows = step.map { |i| ple[i] }.join
+            arena[graph.ple_input*4,rows.bytesize] = rows
+          end
+          positions = step.to_a.pack('L*')
+          arena[graph.position*4,positions.bytesize] = positions
+          vk.check(vk.run_chain(chain, 1, step.size > 1 ? 1 : 0))
+        end
+        vk.check(vk.run_chain(chain, 1, vk::SAVE_STATE))
+        states = vk.read_state(arena, ranges)
+        # Q8 caches keep FP16 scales; pooled keys are FP16 pairs. NaN or Inf
+        # there poisons every later query that selects the position.
+        q8 = graph.instance_variable_get(:@kv_layout).map { |_,stride,ratio| ratio == 1 && stride % 68 == 0 }
+        bad = states.last(kv.size).each_with_index.sum { |bytes,i| nonfinite_halves.call(bytes,q8[i]) }
+        puts "run %d segment %d: %d nonfinite FP16 values in the KV caches" % [run,b,bad] if bad.positive?
+        # After decode steps also compare the last step's output.
+        states << arena[graph.output*4,vectors.first.bytesize] if steps.last.size == 1
+        if run.zero?
+          reference << states
+          next
+        end
+        states.each_with_index do |s,i|
+          expected = reference[b][i]
+          next if s == expected
+          a, e = s.unpack('e*'), expected.unpack('e*')
+          diff = a.each_index.count { |j| a[j].to_s != e[j].to_s }
+          worst = a.each_index.map { |j| (a[j]-e[j]).abs }.select(&:finite?).max
+          offset, words = ranges[i] || [graph.output,a.size]
+          first_bad ||= [b,i]
+          puts "run %d segment %d (positions %d..%d) state %d at word %d (%d words): %d words differ, max |diff| %.3g" %
+            [run,b,range.first,range.first+count-1,i,offset,words,diff,worst || Float::NAN]
+          if i >= graph.zero.size && i < ranges.size
+            _, stride, ratio = graph.instance_variable_get(:@kv_layout)[i-graph.zero.size]
+            rows = a.each_index.select { |j| a[j].to_s != e[j].to_s }.map { |j| j/stride*ratio }.uniq
+            puts "  cache rows at positions #{rows.first(12).join(',')}#{rows.size > 12 ? ",... (#{rows.size} rows)" : ''}"
+          end
+        end
+        break if first_bad && b > first_bad[0]
+      end
+      if first_bad
+        failures += 1
+      elsif run.positive?
+        puts "run #{run}: every state identical after every batch"
+      end
+    end
+  end
+end
+abort "#{failures} of #{repeat-1} replays differed" if failures.positive?

@@ -1,0 +1,19 @@
+#!/usr/bin/env ruby
+# Write the int32 token ids that bin/citron would prefill for PROMPT.txt
+# (chat formatting with the default reasoning effort unless --raw-prompt).
+require_relative '../lib/citron/generation'
+
+raw = ARGV.delete('--raw-prompt')
+abort "usage: #{$0} [--raw-prompt] MODEL.gguf PROMPT.txt > TOKENS.bin" unless ARGV.size == 2
+path, prompt = ARGV
+text = File.binread(prompt)
+sampling = Citron::Sampling.for_prompt(text, raw_prompt: !!raw, temperature: 0)
+vocab = Citron::Vocab.open(path)
+begin
+  ids = Citron::Vocab.tokens(vocab, sampling.format_prompt(text))
+  STDOUT.binmode
+  STDOUT.write(ids.pack('l<*'))
+  warn "#{ids.size} tokens"
+ensure
+  Citron::Vocab.close(vocab)
+end

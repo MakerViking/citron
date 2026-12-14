@@ -1,0 +1,119 @@
+#!/usr/bin/env ruby
+# Dump full-vocabulary float32 logits from the ordinary generation path.
+#
+# The prompt is processed exactly like Generation#ordinary: the first PREFILL
+# tokens (default: all but the last) go through the batched prompt schedules
+# (full width, then the tail modes), every remaining prompt token is a scalar
+# decode step. Logits are written for each decode step at position >= FROM
+# (default: the last prompt token), then for each FORCED token and for GENERATE
+# greedy tokens (CPU argmax of the dumped logits, lowest id on ties).
+# --prefill 0 decodes the whole prompt one token at a time.
+require 'optparse'
+require_relative '../lib/citron/generation'
+
+batch = 1024
+capacity = nil
+prefill = nil
+from = nil
+forced = []
+generate = 0
+out = nil
+ids_out = nil
+parser = OptionParser.new do |opts|
+  opts.banner = "Usage: #{$0} [options] MODEL.gguf TOKENS.bin"
+  opts.on('--batch N', Integer, 'Prompt batch width (default 1024)') { |v| batch = v }
+  opts.on('--context N', Integer, 'Context capacity (default prompt + generated)') { |v| capacity = v }
+  opts.on('--prefill N', Integer, 'Tokens to prefill in batches (default all but the last)') { |v| prefill = v }
+  opts.on('--from N', Integer, 'First decode position whose logits are written') { |v| from = v }
+  opts.on('--force FILE', 'int32 tokens to feed after the prompt') { |v| forced = File.binread(v).unpack('l<*') }
+  opts.on('--generate N', Integer, 'Greedy tokens after the forced ones') { |v| generate = v }
+  opts.on('--out FILE', 'Logit output (default stdout)') { |v| out = v }
+  opts.on('--ids-out FILE', 'Write the fed continuation ids (forced + generated)') { |v| ids_out = v }
+end
+parser.parse!
+abort parser.to_s unless ARGV.size == 2
+path, tokens = ARGV
+ids = File.binread(tokens).unpack('l<*')
+abort 'expected a nonempty int32 token file' if ids.empty?
+prefill ||= ids.size-1
+abort 'invalid --prefill' unless prefill.between?(0,ids.size-1)
+from ||= ids.size-1
+total = ids.size+forced.size+generate
+capacity ||= total
+abort "context #{capacity} is smaller than #{total} tokens" if capacity < total
+
+model = Citron::GGUF.new(path)
+Citron::Generation.validate_model(model, capacity)
+layers = model.metadata.fetch('qwen4exp.block_count')-model.metadata.fetch('qwen4exp.nextn_predict_layers')
+embedding = Citron::Qwen4Embedding.new(model)
+graphs = Citron::Qwen4CompletionGraph.groups(model,0...layers,capacity,batch,prompt_tokens:[prefill,1].max,prompt_cache_layer:layers-1)
+graphs << Citron::Qwen4.new(model,[],capacity,logits:true)
+head = graphs.last
+vocab = model.tensors.fetch('output.weight').dims.last
+sink = out ? File.open(out,'wb') : STDOUT.binmode
+fed = []
+clock = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
+
+run = lambda do |active,&work|
+  next work.call(active) if active.size == graphs.size
+  g = graphs.fetch(active.size)
+  previous = [active.last[1],active.last[0].output] unless active.empty?
+  g.run(resident:true,previous:previous,readback:active.size+1 == graphs.size) do |ctx,arena,device|
+    warn device if active.empty?
+    run.call(active+[[g,ctx,arena]],&work)
+  end
+end
+
+begin
+  run.call([]) do |active|
+    chain = active.map { |_,ctx,_| ctx }
+    warn 'arenas %.3f GiB, %d prompt tokens, prefill %d at batch %d, context %d, vocab %d' %
+      [(graphs.sum(&:resident_arena_bytes)+graphs.first.workspace_bytes.to_i)/1024.0**3,ids.size,prefill,batch,capacity,vocab]
+    start = clock.call
+    pos = 0
+    [[batch,1],*graphs.first.tail_modes].each do |width,mode|
+      while width > 1 && pos+width <= prefill
+        embedding.write_inputs(active,ids.slice(pos,width))
+        positions = (pos...pos+width).to_a.pack('L<*')
+        active[0...-1].each { |g,_,arena| arena[g.position*4,positions.bytesize] = positions }
+        Citron::Compute.check(Citron::Compute.run_chain(chain,active.size-1,mode))
+        pos += width
+      end
+    end
+    warn 'batched %d tokens in %.3f s' % [pos,clock.call-start]
+    queue = ids.dup
+    loop do
+      id = queue[pos] or break
+      head_needed = pos >= from
+      embedding.write_inputs(active,[id])
+      active.each { |g,_,arena| arena[g.position*4,4] = [pos].pack('L<') }
+      Citron::Compute.check(Citron::Compute.run_chain(chain,head_needed ? active.size : active.size-1,0))
+      pos += 1
+      next unless head_needed
+      data = active.last.last[head.output*4,vocab*4]
+      sink.write(data)
+      logits = data.unpack('e*')
+      bad = logits.count { |v| !v.finite? }
+      if bad.positive?
+        warn 'pos %d: %d nonfinite logits' % [pos-1,bad]
+        logits.map! { |v| v.finite? ? v : -Float::INFINITY }
+      end
+      top = logits.each_index.max_by(5) { |i| [logits[i],-i] }
+      warn 'pos %d top %s margin %.5f' % [pos-1,top.map { |i| '%d:%.4f' % [i,logits[i]] }.join(' '),logits[top[0]]-logits[top[1]]]
+      break if pos >= total
+      if pos >= ids.size
+        nxt = forced[pos-ids.size] || top.first
+        fed << nxt
+        queue << nxt
+      end
+    end
+    warn 'done in %.3f s' % (clock.call-start)
+  end
+ensure
+  embedding&.close
+  sink.close if out
+end
+if ids_out
+  # The last fed token's logits are dumped but the token itself is not consumed.
+  File.binwrite(ids_out,fed.pack('l<*'))
+end

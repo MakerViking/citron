@@ -1,5 +1,6 @@
 #include "llama.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -68,9 +69,15 @@ int main(int argc, char **argv) {
     if (!model) return 1;
     auto cp = llama_context_default_params();
     cp.n_ctx = ids.size();
-    cp.n_batch = cp.n_ubatch = 1;
+    // Perturbation controls for noise-floor measurements:
+    // CITRON_REFERENCE_UBATCH=N processes positions before FROM N at a time,
+    // CITRON_REFERENCE_KV=f16 replaces the Q8_0 KV cache.
+    const char *ubatch_env = std::getenv("CITRON_REFERENCE_UBATCH");
+    const int ubatch = ubatch_env ? std::max(1, std::atoi(ubatch_env)) : 1;
+    const char *kv_env = std::getenv("CITRON_REFERENCE_KV");
+    cp.n_batch = cp.n_ubatch = ubatch;
     cp.n_threads = cp.n_threads_batch = 8;
-    cp.type_k = cp.type_v = GGML_TYPE_Q8_0;
+    cp.type_k = cp.type_v = kv_env && !std::strcmp(kv_env, "f16") ? GGML_TYPE_F16 : GGML_TYPE_Q8_0;
     Capture capture{argc == 5 ? argv[3] : "", std::regex(argc == 5 ? argv[4] : "")};
     if (argc == 5) {
         cp.cb_eval = capture_tensor;
@@ -81,16 +88,31 @@ int main(int argc, char **argv) {
     auto *batch = llama_batch_ext_init(ctx);
     if (!batch) return 1;
     const int vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+    // CITRON_REFERENCE_FROM=N writes only the positions >= N.
+    const char *from_env = std::getenv("CITRON_REFERENCE_FROM");
+    const llama_pos from = from_env ? std::atoi(from_env) : 0;
     bool ok = true;
-    for (llama_pos pos = 0; pos < static_cast<llama_pos>(ids.size()); ++pos) {
+    const llama_pos n = static_cast<llama_pos>(ids.size());
+    for (llama_pos pos = 0; ok && pos < n;) {
         capture.pos = pos;
         llama_batch_ext_clear(batch);
-        if (ids[pos] < 0 || ids[pos] >= vocab || llama_batch_ext_add_token(batch, 0, ids[pos]) != 0 ||
-            !llama_batch_ext_set_pos(batch, 0, &pos) || !llama_batch_ext_set_output_logits(batch, 0, true) ||
-            llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch) != 0) {
+        // Positions before FROM run in chunks, each later position alone.
+        const llama_pos end = pos < from ? std::min<llama_pos>({pos + ubatch, from, n}) : pos + 1;
+        for (llama_pos p = pos; p < end; ++p) {
+            const int32_t idx = ids[p] < 0 || ids[p] >= vocab ? -1 : llama_batch_ext_add_token(batch, 0, ids[p]);
+            if (idx != p - pos || !llama_batch_ext_set_pos(batch, idx, &p) ||
+                !llama_batch_ext_set_output_logits(batch, idx, p >= from)) {
+                ok = false;
+                break;
+            }
+        }
+        if (!ok || llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch) != 0) {
             ok = false;
             break;
         }
+        const bool emit = pos >= from;
+        pos = end;
+        if (!emit) continue;
         const float *logits = llama_get_logits_ith(ctx, -1);
         if (!logits || std::fwrite(logits, sizeof(float), vocab, stdout) != static_cast<size_t>(vocab)) {
             ok = false;

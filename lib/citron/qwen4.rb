@@ -378,6 +378,10 @@ module Citron
       q, k, v, scratch, last, dim, kvheads, repeats, tiles, selected = args
       return super unless @batch >= 32 && @sparse && dim == 256 && repeats % 8 == 0 && tiles <= 132 && merge.first == 13
       heads = kvheads * repeats
+      if repeats == 8 && !@matrix && RDNA2_ATTENTION
+        schedule_rdna2_attention(q, k, v, scratch, last, selected, tiles, heads, kvheads, merge)
+        return
+      end
       if repeats == 8 && @batch >= 512 && @matrix
         # Independent tokens supply enough work to finish each K/V head in one group.
         params = [q,k,v,merge[3],last,selected,merge[2],heads,kvheads,@strides.fetch(selected)]
@@ -408,6 +412,34 @@ module Citron
         @prompt_dispatches << [prompt_kernel('qwen4_sparse_value'),params.pack('L*').ljust(64,"\0"),[4,heads/4],count]
         final = [scratch+factors,merge[2],merge[3],stride,first,heads]
         @prompt_dispatches << [prompt_kernel('qwen4_sparse_end'),final.pack('L*').ljust(64,"\0"),heads,count]
+      end
+    end
+
+    # RDNA2 sparse attention (qwen4_sparse_dot4): one workgroup per token and
+    # K/V head reads each selected K/V row once for all eight query heads.
+    # Wide batches give every token one workgroup over all its positions;
+    # narrower ones split positions into 128-row parts merged by
+    # qwen4_sparse_matrix_end. CITRON_RDNA2_ATTENTION=0 restores the
+    # qk/value/end kernels.
+    RDNA2_ATTENTION = ENV.fetch('CITRON_RDNA2_ATTENTION','1') != '0'
+    RDNA2_GATED_BATCH = Integer(ENV.fetch('CITRON_RDNA2_GATED_BATCH','256'))
+
+    def schedule_rdna2_attention(q, k, v, scratch, last, selected, tiles, heads, kvheads, merge)
+      warn "DEBUG attention tiles=#{tiles} heads=#{heads} kvheads=#{kvheads} batch=#{@batch} layer=#{@layer} topk=#{meta(%q(attention.indexer.top_k))}" if ENV["CITRON_DEBUG_ATTN"]
+      if @batch >= RDNA2_GATED_BATCH
+        params = [q,k,v,merge[3],last,selected,merge[2],heads,kvheads,@strides.fetch(selected)]
+        @prompt_dispatches << [prompt_kernel(ENV.fetch('CITRON_ATTN_SHADER','qwen4_sparse_dot4')),params.pack('L*').ljust(64,"\0"),[1,kvheads],@batch]
+        return
+      end
+      splits = (tiles+7)/8
+      stride = heads*splits*258
+      slots = [@batch,@strides.fetch(scratch)*@partial_slots.fetch(scratch)/stride].min
+      (0...@batch).step(slots) do |first|
+        count = [slots,@batch-first].min
+        params = [q,k,v,scratch,last,selected,splits,heads,kvheads,@strides.fetch(selected),stride,first]
+        @prompt_dispatches << [prompt_kernel('qwen4_sparse_dot4_split'),params.pack('L*').ljust(64,"\0"),[splits,kvheads],count]
+        final = [scratch,merge[2],merge[3],last,stride,first,heads,splits]
+        @prompt_dispatches << [prompt_kernel('qwen4_sparse_matrix_end'),final.pack('L*').ljust(64,"\0"),heads,count]
       end
     end
 

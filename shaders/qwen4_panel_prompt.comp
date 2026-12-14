@@ -2,6 +2,9 @@
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_EXT_integer_dot_product : require
 #extension GL_KHR_shader_subgroup_clustered : require
+#ifdef BUTTERFLY
+#extension GL_KHR_shader_subgroup_shuffle : require
+#endif
 layout(local_size_x=128) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(constant_id=0) const uint first_format=40;
@@ -32,6 +35,83 @@ void main() {
         load_quant_block(p.a,fmt,i,weights[r][k]);
         if(second_format!=0) load_quant_block(p.b,uf,i,up[r][k]);
     }
+#ifdef BUTTERFLY
+    // Reduce-scatter the PANEL_ROWS x STEP_TOKENS sums of the prompt rows across the
+    // cluster. Step s adds partner lane l^(1<<s), as subgroupClusteredAdd does,
+    // but each lane keeps only the half of the outputs selected by bit s.
+    // The sums are those of the same binary tree, and lane l ends with output
+    // bitreverse(l), which it finishes.
+#ifndef STEP_TOKENS
+#define STEP_TOKENS 4
+#endif
+#if PANEL_ROWS*STEP_TOKENS>32
+#error "each lane of a 32-lane cluster finishes at most one output"
+#endif
+    const uint N=PANEL_ROWS*STEP_TOKENS;
+    const uint NBITS=N==4 ? 2 : N==8 ? 3 : N==16 ? 4 : N==32 ? 5 : 6;
+    uint mine=bitfieldReverse(lane)>>(32-NBITS);
+    uint er=mine/STEP_TOKENS,em=mine%STEP_TOKENS;
+    for(uint t=first;t<first+PANEL_TOKENS;t+=STEP_TOKENS) {
+        float sums[N],aux_sums[N];
+        [[unroll]] for(uint m=0;m<STEP_TOKENS;m++) {
+            float result[PANEL_ROWS],aux[PANEL_ROWS];
+            [[unroll]] for(uint r=0;r<PANEL_ROWS;r++) {
+                result[r]=0;
+                aux[r]=0;
+            }
+            [[unroll]] for(uint k=0;k<BLOCKS_PER_LANE;k++) {
+                uint q=p.qx+((t+m)*blocks+lane+k*width)*10;
+                float scale=uintBitsToFloat(w[q]);
+                [[unroll]] for(uint r=0;r<PANEL_ROWS;r++) {
+                    result[r]+=quant_dot(weights[r][k],fmt,q,scale);
+                    if(second_format!=0) aux[r]+=quant_dot(up[r][k],uf,q,scale);
+                }
+            }
+            [[unroll]] for(uint r=0;r<PANEL_ROWS;r++) {
+                sums[r*STEP_TOKENS+m]=result[r];
+                aux_sums[r*STEP_TOKENS+m]=aux[r];
+            }
+        }
+        uint n=N;
+        [[unroll]] for(uint b=0;b<5;b++) {
+            if((1u<<b)>=width) break;
+            bool upper=((lane>>b)&1u)!=0;
+            if(n>1) {
+                n/=2;
+                [[unroll]] for(uint i=0;i<N/2;i++) {
+                    if(i<n) {
+                        float keep=upper ? sums[i+n] : sums[i],send=upper ? sums[i] : sums[i+n];
+                        sums[i]=keep+subgroupShuffleXor(send,1u<<b);
+                        if(second_format!=0) {
+                            keep=upper ? aux_sums[i+n] : aux_sums[i];
+                            send=upper ? aux_sums[i] : aux_sums[i+n];
+                            aux_sums[i]=keep+subgroupShuffleXor(send,1u<<b);
+                        }
+                    }
+                }
+            } else {
+                sums[0]+=subgroupShuffleXor(sums[0],1u<<b);
+                if(second_format!=0) aux_sums[0]+=subgroupShuffleXor(aux_sums[0],1u<<b);
+            }
+        }
+        float value=sums[0];
+        if(second_format!=0) {
+            float u=aux_sums[0];
+            if(p.inv!=0) {
+                float inv=uintBitsToFloat(w[p.inv+t+em]);
+                value*=inv;
+                u*=inv;
+            }
+            value=value/(1+exp(-value))*u;
+        } else if(p.inv!=0) value*=uintBitsToFloat(w[p.inv+t+em]);
+        uint row=row0+er*step,index=(t+em)*p.rows+row;
+        if(lane<N && row<p.rows) {
+            if(p.residual!=0) value+=uintBitsToFloat(w[p.residual+index]);
+            w[p.outvec+index]=floatBitsToUint(value);
+        }
+    }
+}
+#else
     for(uint t=first;t<first+PANEL_TOKENS;t+=4) {
         [[unroll]] for(uint m=0;m<4;m++) {
             float result[PANEL_ROWS],aux[PANEL_ROWS];
@@ -67,3 +147,4 @@ void main() {
         }
     }
 }
+#endif

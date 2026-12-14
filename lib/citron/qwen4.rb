@@ -135,6 +135,16 @@ module Citron
 
     def tile_formats = TILES
 
+    # Panels for GPUs without matrix cores, by input width and whether a
+    # second (up) projection is fused: shader, rows per lane cluster and
+    # prompt positions per workgroup. Bit-identical to qwen4_panel*_prompt.
+    BUTTERFLY_PANELS = {
+      [256, false] => ['qwen4_panel1_butterfly8', 4, 64],
+      [512, false] => ['qwen4_panel1_butterfly16', 4, 32],
+      [2048, false] => ['qwen4_panel2_butterfly', 8, 256],
+      [2048, true] => ['qwen4_panel2_pair_butterfly', 2, 128],
+      [4096, false] => ['qwen4_panel4_butterfly', 4, 128]
+    }.freeze
     HALF_PLANES = 15
     LANGFIX_HEAD = 2048 # specialization bit in tile_matvec
     def projection_format(tensor)
@@ -170,7 +180,7 @@ module Citron
     end
 
     def variant_loader(shader)
-      return :add_wave32_variant if %w[qwen4_backbone_wmma qwen4_routed_wmma qwen4_routed_dot4 tile_matvec qwen4_ffn_verify_input qwen4_ffn_reuse_gate qwen4_ffn_verify_down qwen4_ffn_gate qwen4_ffn_down qwen4_ffn_gate_grouped qwen4_ffn_down_grouped qwen4_ffn_gate_rows4 qwen4_ffn_gate_expert_major qwen4_ffn_gate_stream qwen4_expert_fused qwen4_expert_serial qwen4_expert_gate qwen4_expert_down qwen4_expert_down_packed qwen4_control_gate qwen4_control_down].include?(shader)
+      return :add_wave32_variant if %w[qwen4_panel2_butterfly qwen4_backbone_wmma qwen4_routed_wmma qwen4_routed_dot4 tile_matvec qwen4_ffn_verify_input qwen4_ffn_reuse_gate qwen4_ffn_verify_down qwen4_ffn_gate qwen4_ffn_down qwen4_ffn_gate_grouped qwen4_ffn_down_grouped qwen4_ffn_gate_rows4 qwen4_ffn_gate_expert_major qwen4_ffn_gate_stream qwen4_expert_fused qwen4_expert_serial qwen4_expert_gate qwen4_expert_down qwen4_expert_down_packed qwen4_control_gate qwen4_control_down].include?(shader)
       super
     end
 
@@ -659,6 +669,14 @@ module Citron
                   end
           if panel
             blocks,rows,tokens = panel
+            # Without matrix cores, each lane finishes one reduced output.
+            # CITRON_DENSE_BUTTERFLY=0 keeps the original panels.
+            butterfly, rows_per_cluster, positions = BUTTERFLY_PANELS[[args[3], !second.zero?]] unless @matrix || ENV['CITRON_DENSE_BUTTERFLY'] == '0'
+            if butterfly && (@batch % positions).zero?
+              projection = prompt_kernel(butterfly,[first,second])
+              @prompt_dispatches << [projection,args.pack('L16'),(groups+rows_per_cluster-1)/rows_per_cluster,@batch/positions]
+              return
+            end
             projection = prompt_kernel("qwen4_panel#{blocks}_prompt",[first,second])
             @prompt_dispatches << [projection,args.pack('L16'),(groups+rows-1)/rows,@batch/tokens]
             return

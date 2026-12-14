@@ -1,0 +1,223 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_integer_dot_product : require
+// LDS-tiled packed-dot GEMM for dense prompt projections on GPUs without
+// matrix cores. It reproduces qwen4_panel_prompt and qwen4_projection_prompt
+// bit for bit: the same integer block sums, the same per-block float terms,
+// the same sequential sum over the blocks of one lane class (blocks l,
+// l+WIDTH, ...) and the same binary reduction tree over the WIDTH classes.
+#ifndef GEMM_ROWS
+#define GEMM_ROWS 8      // weight rows per thread (uniform across 32 threads)
+#endif
+#ifndef GEMM_TOKENS
+#define GEMM_TOKENS 2    // prompt positions per thread, 32 apart
+#endif
+#ifndef GEMM_GROUPS
+#define GEMM_GROUPS 4    // row groups of 32 threads
+#endif
+#ifndef GEMM_TOKEN_GROUPS
+#define GEMM_TOKEN_GROUPS 1
+#endif
+#ifndef GEMM_STAGE
+#define GEMM_STAGE 4     // quantization blocks per LDS stage
+#endif
+#define BM (GEMM_ROWS*GEMM_GROUPS)
+#define BN (32*GEMM_TOKENS*GEMM_TOKEN_GROUPS)
+#define THREADS (32*GEMM_GROUPS*GEMM_TOKEN_GROUPS)
+layout(local_size_x=THREADS) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+// Bits 12-15 of the first format hold the blocks per lane class.
+layout(constant_id=0) const uint first_format=40|(2<<12);
+layout(constant_id=1) const uint second_format=0;
+layout(push_constant) uniform Params { uint x,qx,outvec,cols,a,b,residual,inv,tables,rows; } p;
+#include "tile_dot.glsl"
+
+const uint WIDTH=(first_format&1024u)!=0 ? 8 : (first_format&512u)!=0 ? 16 : 32;
+const uint PER_LANE=(first_format>>12)&15u;
+const uint SB=GEMM_STAGE;
+// Lane classes per stage, stages per lane class.
+const uint LC=SB>=PER_LANE ? SB/PER_LANE : 1;
+const uint SPL=PER_LANE>SB ? PER_LANE/SB : 1;
+const uint STATIC_LEVELS=LC==1 ? 0 : LC==2 ? 1 : LC==4 ? 2 : 3;
+const uint GROUPS=WIDTH/LC;
+const uint LEVELS=GROUPS==1 ? 0 : GROUPS==2 ? 1 : GROUPS==4 ? 2 : GROUPS==8 ? 3 : GROUPS==16 ? 4 : 5;
+const bool FUSED=second_format!=0;
+// With a second format each thread computes GEMM_ROWS/2 rows of both.
+const uint REAL_BM=FUSED ? BM/2 : BM;
+const uint FIRST=(first_format&255u)-32,SECOND=second_format-32;
+
+// Stage slot o covers block (o%PER_LANE)*WIDTH+o/PER_LANE of the row.
+shared uvec4 weight_codes[SB*BM*2];
+shared vec2 weight_factors[SB*BM];
+shared uvec4 input_codes[SB*2*BN];
+shared float input_scales[SB*BN];
+shared int input_sums[SB*BN];
+
+// finish_quant_dot as RADV compiles it for the scalar kernels: a block
+// contributes scale*d*total (Q8_0, IQ4_XS) or scale*dot(factors,...), where
+// dot(a,b) is fma(a.x,b.x,a.y*b.y). The first block of a lane class is a
+// rounded product and each further block is fused into the running sum.
+// Precise arithmetic keeps the compiler from fusing anything else.
+precise float term_scale(uint fmt,vec2 f,float scale) {
+    return (fmt==G_Q8 || fmt==G_IQ4XS) ? scale*f.x : scale;
+}
+precise float term_value(uint fmt,vec2 f,ivec2 sums,int xsum) {
+    if(fmt==G_Q8 || fmt==G_IQ4XS) return float(sums.x+sums.y);
+    if(fmt==G_Q4 || fmt==G_Q5) return fma(f.x,float(sums.x+sums.y),f.y*float(xsum));
+    return fma(f.x,float(sums.x),f.y*float(sums.y));
+}
+
+void main() {
+    uint linear=gl_WorkGroupID.y*gl_NumWorkGroups.x+gl_WorkGroupID.x;
+    uint first=(linear%gl_NumWorkGroups.y)*BN;
+    uint row0=(linear/gl_NumWorkGroups.y)*REAL_BM;
+    uint tid=gl_LocalInvocationIndex,lane=tid%32;
+    uint group=(tid/32)%GEMM_GROUPS,token_group=tid/(32*GEMM_GROUPS);
+    uint blocks=p.cols/32;
+
+    // Separate small arrays per tree level stay in registers. (RADV moves
+    // larger function arrays with indirect access to scratch before loops
+    // are unrolled.)
+    precise float pair[GEMM_ROWS][GEMM_TOKENS],stage_sum[GEMM_ROWS][GEMM_TOKENS],result[GEMM_ROWS][GEMM_TOKENS];
+    precise float t0[GEMM_ROWS][GEMM_TOKENS],t1[GEMM_ROWS][GEMM_TOKENS],t2[GEMM_ROWS][GEMM_TOKENS],
+                  t3[GEMM_ROWS][GEMM_TOKENS],t4[GEMM_ROWS][GEMM_TOKENS];
+    precise float l0[GEMM_ROWS][GEMM_TOKENS],l1[GEMM_ROWS][GEMM_TOKENS],l2[GEMM_ROWS][GEMM_TOKENS];
+    [[unroll]] for(uint r=0;r<GEMM_ROWS;r++) [[unroll]] for(uint i=0;i<GEMM_TOKENS;i++) pair[r][i]=-0.0;
+
+    for(uint g=0;g<GROUPS;g++) {
+        for(uint sub=0;sub<SPL;sub++) {
+            uint stage=g*LC*PER_LANE+sub*SB;
+            barrier();
+            for(uint i=tid;i<SB*BM;i+=THREADS) {
+                uint slot=i%BM,o=stage+i/BM;
+                uint k=(o%PER_LANE)*WIDTH+o/PER_LANE;
+                uint row=min(row0+slot%REAL_BM,p.rows-1);
+                QuantBlock block;
+                bool second=FUSED && slot>=REAL_BM;
+                if(second) load_quant_block(p.b,SECOND,row*blocks+k,block);
+                else load_quant_block(p.a,FIRST,row*blocks+k,block);
+                uint fmt=second ? SECOND : FIRST;
+                weight_codes[2*i]=uvec4(block.codes[0],block.codes[1],block.codes[2],block.codes[3]);
+                weight_codes[2*i+1]=uvec4(block.codes[4],block.codes[5],block.codes[6],block.codes[7]);
+                weight_factors[i]=(fmt==G_Q8 || fmt==G_IQ4XS) ? vec2(block.d,0) : block.factors;
+            }
+            for(uint i=tid;i<SB*BN;i+=THREADS) {
+                uint t=i%BN,s=i/BN,o=stage+s;
+                uint k=(o%PER_LANE)*WIDTH+o/PER_LANE;
+                uint q=p.qx+((first+t)*blocks+k)*10;
+                input_scales[i]=uintBitsToFloat(w[q]);
+                input_codes[(2*s)*BN+t]=uvec4(w[q+1],w[q+2],w[q+3],w[q+4]);
+                input_codes[(2*s+1)*BN+t]=uvec4(w[q+5],w[q+6],w[q+7],w[q+8]);
+                input_sums[i]=int(w[q+9]);
+            }
+            barrier();
+
+            [[unroll]] for(uint s=0;s<SB;s++) {
+                uvec4 x0[GEMM_TOKENS],x1[GEMM_TOKENS];
+                float scale[GEMM_TOKENS];
+                int xsum[GEMM_TOKENS];
+                [[unroll]] for(uint i=0;i<GEMM_TOKENS;i++) {
+                    uint t=lane+32*(token_group*GEMM_TOKENS+i);
+                    x0[i]=input_codes[(2*s)*BN+t];
+                    x1[i]=input_codes[(2*s+1)*BN+t];
+                    scale[i]=input_scales[s*BN+t];
+                    xsum[i]=input_sums[s*BN+t];
+                }
+                [[unroll]] for(uint r=0;r<GEMM_ROWS;r++) {
+                    uint slot=FUSED ? (r<GEMM_ROWS/2 ? group*(GEMM_ROWS/2)+r : REAL_BM+group*(GEMM_ROWS/2)+r-GEMM_ROWS/2)
+                                    : group*GEMM_ROWS+r;
+                    uint fmt=FUSED && r>=GEMM_ROWS/2 ? SECOND : FIRST;
+                    uvec4 c0=weight_codes[2*(s*BM+slot)],c1=weight_codes[2*(s*BM+slot)+1];
+                    vec2 f=weight_factors[s*BM+slot];
+                    [[unroll]] for(uint i=0;i<GEMM_TOKENS;i++) {
+                        ivec2 sums=ivec2(0);
+                        sums.x+=dotPacked4x8EXT(int(c0.x),int(x0[i].x));
+                        sums.x+=dotPacked4x8EXT(int(c0.y),int(x0[i].y));
+                        sums.x+=dotPacked4x8EXT(int(c0.z),int(x0[i].z));
+                        sums.x+=dotPacked4x8EXT(int(c0.w),int(x0[i].w));
+                        // Integer sums are exact: only Q6_K needs its halves apart.
+                        int h=fmt==G_Q6 ? 1 : 0;
+                        sums[h]+=dotPacked4x8EXT(int(c1.x),int(x1[i].x));
+                        sums[h]+=dotPacked4x8EXT(int(c1.y),int(x1[i].y));
+                        sums[h]+=dotPacked4x8EXT(int(c1.z),int(x1[i].z));
+                        sums[h]+=dotPacked4x8EXT(int(c1.w),int(x1[i].w));
+                        pair[r][i]=fma(term_scale(fmt,f,scale[i]),term_value(fmt,f,sums,xsum[i]),pair[r][i]);
+                    }
+                }
+                // A lane class is complete: enter the static tree of this stage.
+                if(SPL==1 && s%PER_LANE==PER_LANE-1) {
+                    uint c=s/PER_LANE;
+                    [[unroll]] for(uint r=0;r<GEMM_ROWS;r++) [[unroll]] for(uint i=0;i<GEMM_TOKENS;i++) {
+                        precise float value=pair[r][i];
+                        pair[r][i]=-0.0;
+                        if(STATIC_LEVELS==0) stage_sum[r][i]=value;
+                        else if((c&1u)==0) l0[r][i]=value;
+                        else {
+                            value=l0[r][i]+value;
+                            if(STATIC_LEVELS==1) stage_sum[r][i]=value;
+                            else if((c&2u)==0) l1[r][i]=value;
+                            else {
+                                value=l1[r][i]+value;
+                                if(STATIC_LEVELS==2) stage_sum[r][i]=value;
+                                else if((c&4u)==0) l2[r][i]=value;
+                                else stage_sum[r][i]=l2[r][i]+value;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if(SPL!=1) {
+            [[unroll]] for(uint r=0;r<GEMM_ROWS;r++) [[unroll]] for(uint i=0;i<GEMM_TOKENS;i++) {
+                stage_sum[r][i]=pair[r][i];
+                pair[r][i]=-0.0;
+            }
+        }
+        // Merge this group of LC lane classes into the reduction tree: a
+        // group index with m trailing ones combines with levels 0..m-1.
+        uint carries=findLSB(~g);
+#define FOR_OUTPUTS [[unroll]] for(uint r=0;r<GEMM_ROWS;r++) [[unroll]] for(uint i=0;i<GEMM_TOKENS;i++)
+        if(LEVELS==0) { FOR_OUTPUTS result[r][i]=stage_sum[r][i]; }
+        else if(carries==0) { FOR_OUTPUTS t0[r][i]=stage_sum[r][i]; }
+        else if(carries==1) { FOR_OUTPUTS {
+            precise float v=t0[r][i]+stage_sum[r][i];
+            if(LEVELS==1) result[r][i]=v; else t1[r][i]=v;
+        } }
+        else if(carries==2) { FOR_OUTPUTS {
+            precise float v=t1[r][i]+(t0[r][i]+stage_sum[r][i]);
+            if(LEVELS==2) result[r][i]=v; else t2[r][i]=v;
+        } }
+        else if(carries==3) { FOR_OUTPUTS {
+            precise float v=t2[r][i]+(t1[r][i]+(t0[r][i]+stage_sum[r][i]));
+            if(LEVELS==3) result[r][i]=v; else t3[r][i]=v;
+        } }
+        else if(carries==4) { FOR_OUTPUTS {
+            precise float v=t3[r][i]+(t2[r][i]+(t1[r][i]+(t0[r][i]+stage_sum[r][i])));
+            if(LEVELS==4) result[r][i]=v; else t4[r][i]=v;
+        } }
+        else { FOR_OUTPUTS {
+            result[r][i]=t4[r][i]+(t3[r][i]+(t2[r][i]+(t1[r][i]+(t0[r][i]+stage_sum[r][i]))));
+        } }
+    }
+
+    // result holds the complete reduction.
+    [[unroll]] for(uint r=0;r<(FUSED ? GEMM_ROWS/2 : GEMM_ROWS);r++) [[unroll]] for(uint i=0;i<GEMM_TOKENS;i++) {
+        uint t=first+lane+32*(token_group*GEMM_TOKENS+i);
+        uint row=row0+(FUSED ? group*(GEMM_ROWS/2) : group*GEMM_ROWS)+r;
+        float value=result[r][i];
+        if(FUSED) {
+            float u=result[r+GEMM_ROWS/2][i];
+            if(p.inv!=0) {
+                float inv=uintBitsToFloat(w[p.inv+t]);
+                value*=inv;
+                u*=inv;
+            }
+            value=value/(1+exp(-value))*u;
+        } else if(p.inv!=0) value*=uintBitsToFloat(w[p.inv+t]);
+        uint index=t*p.rows+row;
+        if(row<p.rows) {
+            if(p.residual!=0) value+=uintBitsToFloat(w[p.residual+index]);
+            w[p.outvec+index]=floatBitsToUint(value);
+        }
+    }
+}

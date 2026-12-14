@@ -80,6 +80,8 @@ def segment_order(ids, used, experts, chunk)
         offset += segment.size
       end
     end
+    # Optionally schedule the longest segments first.
+    order[start..] = order[start..].sort_by { |d| -(d >> 24) } if ENV['BIG_FIRST']
     grids << [start,order.size-start]
     by_expert.each { |assigned| order.concat(assigned) }
   end
@@ -216,7 +218,7 @@ layers.each do |layer|
     ms = ->(range) { median(times.map { |t| t[range].sum }) }
     nonempty = order.size - grids.sum(&:last)
     puts "layer #{layer}: gate/up #{gate.type}/#{up.type}, down #{down.type}, #{jobs} assignments, #{grids.sum(&:last)} segments (#{CHUNK}-token chunks)"
-    puts '  %-28s gate/up %7.3f ms  down %7.3f ms' % ['qwen4_segment_prompt',ms[stages[:ref_gu]],ms[stages[:ref_down]]]
+    puts '  %-28s gate/up %7.3f ms  down %7.3f ms  (hidden Q8 pass %.3f ms)' % ['qwen4_segment_prompt',ms[stages[:ref_gu]],ms[stages[:ref_down]],ms[stages[:ref_gu].end...stages[:ref_down].begin]]
     ref = [mem[hidden*4,jobs*rows*4],mem[hq*4,jobs*rows/32*40],mem[out*4,jobs*cols*4]]
     candidates.each do |c|
       got = [mem[cand_hidden*4,jobs*rows*4],mem[cand_hq*4,jobs*rows/32*40],mem[cand_out*4,jobs*cols*4]]

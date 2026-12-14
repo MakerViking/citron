@@ -64,6 +64,24 @@ module Citron
       end
     end
 
+    # The schedule builder runs before any Vulkan context exists, so it asks the
+    # selected GPU for its capabilities once. CITRON_MATRIX=0/1 overrides the
+    # matrix-core probe, e.g. to run the RDNA2 kernels on an RDNA3 card.
+    class << self
+      attr_writer :gpu_index
+      def gpu_index = @gpu_index
+
+      def device_info(index = @gpu_index)
+        (@device_info ||= {})[index] ||= probe(index)
+      end
+
+      def matrix?
+        return ENV['CITRON_MATRIX'] == '1' if %w[0 1].include?(ENV['CITRON_MATRIX'])
+        @matrix = device_info[:matrix] if @matrix.nil?
+        @matrix
+      end
+    end
+
     def self.check(status)
       raise "Vulkan returned #{status}" unless status.zero?
     end

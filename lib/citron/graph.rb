@@ -380,7 +380,7 @@ module Citron
       # shrink the attention batch without shrinking the matrix multiply batch.
       stride = heads * tiles * (dim + 2)
       slots = (32 * 1024**2 / (stride * 4)).clamp(1, @batch)
-      matrix_prompt = selected.zero? && dim == 256 && @batch % 16 == 0 && @capacity >= 1024
+      matrix_prompt = Compute.matrix? && selected.zero? && dim == 256 && @batch % 16 == 0 && @capacity >= 1024
       partial = attention_workspace(stride,slots)
       @strides[partial] = stride
       @partial_slots[partial] = slots

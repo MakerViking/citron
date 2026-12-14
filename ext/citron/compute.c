@@ -279,12 +279,30 @@ static VALUE r_local_copies(VALUE self, VALUE ctx, VALUE copies, VALUE count) {
     return Qnil;
 }
 
+static VALUE r_probe(VALUE self, VALUE gpu_index) {
+    int index = NIL_P(gpu_index) ? -1 : NUM2INT(gpu_index);
+    CitronProbe probe;
+    char device_error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128];
+    int status = citron_probe(index, &probe, device_error);
+    if (*device_error) rb_raise(rb_eArgError, "%s", device_error);
+    if (status) rb_raise(rb_eRuntimeError, "Vulkan returned %d", status);
+    VALUE h = rb_hash_new();
+    rb_hash_aset(h, ID2SYM(rb_intern("name")), rb_str_new_cstr(probe.name));
+    rb_hash_aset(h, ID2SYM(rb_intern("device_id")), UINT2NUM(probe.device_id));
+    rb_hash_aset(h, ID2SYM(rb_intern("matrix")), probe.cooperative ? Qtrue : Qfalse);
+    rb_hash_aset(h, ID2SYM(rb_intern("vram_bytes")), ULL2NUM(probe.vram_bytes));
+    rb_hash_aset(h, ID2SYM(rb_intern("vram_budget")), ULL2NUM(probe.vram_budget));
+    rb_hash_aset(h, ID2SYM(rb_intern("vram_usage")), ULL2NUM(probe.vram_usage));
+    return h;
+}
+
 void citron_init_compute(VALUE citron) {
     VALUE mod = rb_define_module_under(citron, "Compute");
     context_class = rb_define_class_under(mod, "Context", rb_cObject);
     rb_undef_alloc_func(context_class);
     mapping_id = rb_intern("@mapped_buffer");
     rb_define_singleton_method(mod, "create", create, -1);
+    rb_define_singleton_method(mod, "probe", r_probe, 1);
     rb_define_singleton_method(mod, "free", close_context, 1);
     rb_define_singleton_method(mod, "mapped", mapped, 1);
     rb_define_singleton_method(mod, "compact_staging", compact, 3);

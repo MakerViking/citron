@@ -2,6 +2,13 @@
 #include <vulkan/vulkan.h>
 
 typedef struct Compute Compute;
+typedef struct {
+    char name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
+    uint32_t device_id;
+    int cooperative;
+    uint64_t vram_bytes, vram_budget, vram_usage;
+} CitronProbe;
+int citron_probe(int gpu_index, CitronProbe *out, char device_error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128]);
 void citron_free(Compute *c);
 void citron_workspace_masks(Compute *c, uint32_t private_mask, uint32_t shared_mask);
 int citron_add_variant(Compute *c, const uint32_t *code, size_t length, uint32_t count, const uint32_t *values);

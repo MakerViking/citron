@@ -51,7 +51,10 @@ module Citron
       @mixer_low = {}
       @recurrent_pack = {}
       @recurrent_gated = {}
-      @matrix_expert_formats = batch >= 4096 ? WIDE_WMMA_EXPERT_FORMATS : WMMA_EXPERT_FORMATS
+      # RDNA2 and older have no matrix cores. Every WMMA branch below then
+      # takes its packed-dot fallback.
+      @matrix = Compute.matrix?
+      @matrix_expert_formats = !@matrix ? [] : batch >= 4096 ? WIDE_WMMA_EXPERT_FORMATS : WMMA_EXPERT_FORMATS
       @use_langfix = langfix
       @split_ffn = split_ffn
       @candidates = candidates
@@ -352,7 +355,7 @@ module Citron
           if n >= 32 || (@shared_scratch && @saving_prefix && n.between?(2,8))
             _,query,pooled,_,position,keep = score_args
             params = [query+start*512,pooled,scores,position+start,keep,@strides.fetch(scores),n]
-            shader,rows = n >= 32 ? ['qwen4_scores_matrix',16] : ['qwen4_scores_short',8]
+            shader,rows = n < 32 ? ['qwen4_scores_short',8] : @matrix ? ['qwen4_scores_matrix',16] : [rdna2_scores_kernel,32]
             @prompt_dispatches << [prompt_kernel(shader),params.pack('L*').ljust(64,"\0"),256,(n+rows-1)/rows]
           else
             super(0,score_groups,score_args,start,n)
@@ -365,6 +368,9 @@ module Citron
       super
     end
 
+    # Without matrix cores, the FP32 32-row scorer replaces qwen4_scores_matrix.
+    def rdna2_scores_kernel = 'qwen4_scores_prompt'
+
     # Retain each selected position's softmax weight once. Four value sums per
     # channel preserve the scalar tile order while avoiding a 256-channel
     # partial vector for every 16-position tile.
@@ -372,13 +378,13 @@ module Citron
       q, k, v, scratch, last, dim, kvheads, repeats, tiles, selected = args
       return super unless @batch >= 32 && @sparse && dim == 256 && repeats % 8 == 0 && tiles <= 132 && merge.first == 13
       heads = kvheads * repeats
-      if repeats == 8 && @batch >= 512
+      if repeats == 8 && @batch >= 512 && @matrix
         # Independent tokens supply enough work to finish each K/V head in one group.
         params = [q,k,v,merge[3],last,selected,merge[2],heads,kvheads,@strides.fetch(selected)]
         @prompt_dispatches << [prompt_kernel('qwen4_sparse_gated'),params.pack('L*').ljust(64,"\0"),[1,kvheads],@batch]
         return
       end
-      if repeats == 8 && @batch >= 64
+      if repeats == 8 && @batch >= 64 && @matrix
         splits = (tiles+7)/8
         stride = heads*splits*258
         slots = [@batch,@strides.fetch(scratch)*@partial_slots.fetch(scratch)/stride].min
@@ -601,7 +607,7 @@ module Citron
           return
         end
         # The hyperconnection has 256 low-rank channels and four injection gates.
-        if (@batch%64).zero? && first==TILES.fetch('Q8_0').first &&
+        if @matrix && (@batch%64).zero? && first==TILES.fetch('Q8_0').first &&
            second.zero? && args[3]==8192 && args[9]==260
           @prompt_dispatches << [prompt_kernel('qwen4_small_wmma'),args.pack('L16'),4,@batch/64]
           tail = args.dup
@@ -609,12 +615,12 @@ module Citron
           @prompt_dispatches << [prompt_kernel('qwen4_projection_prompt',[first,second]),tail.pack('L16'),1,@batch/16]
           return
         end
-        if (@batch%128).zero? && (first & 255) == TILES.fetch('Q8_0').first &&
+        if @matrix && (@batch%128).zero? && (first & 255) == TILES.fetch('Q8_0').first &&
            second.zero? && args[9]>=2048 && (args[9]%128).zero? && (args[3]%64).zero?
           @prompt_dispatches << [prompt_kernel('qwen4_dense_wmma'),args.pack('L16'),args[9]/128,@batch/128]
           return
         end
-        if (@batch % 128).zero? && second.zero? && BACKBONE_MATRIX_FORMATS.include?(first) &&
+        if @matrix && (@batch % 128).zero? && second.zero? && BACKBONE_MATRIX_FORMATS.include?(first) &&
            [2048, 4096].include?(args[3]) && args[9] >= 2048 && (args[9] % 128).zero?
           tile = prompt_kernel('qwen4_backbone_wmma', [first, second])
           @prompt_dispatches << [tile, args.pack('L16'), args[9]/128, @batch/128]
@@ -629,7 +635,7 @@ module Citron
           @prompt_dispatches << [transpose,address,grid,1]
           return
         end
-        if @batch >= 64 && (@batch % 64).zero? && second.zero? && args[3] == 2048 && args[9] >= 8192 && (args[9] % 64).zero?
+        if @matrix && @batch >= 64 && (@batch % 64).zero? && second.zero? && args[3] == 2048 && args[9] >= 8192 && (args[9] % 64).zero?
           shader = case first
                    when TILES.fetch('IQ4_XS').first then 'qwen4_iq4_matrix_prompt'
                    when TILES.fetch('Q8_0').first then 'qwen4_q8_matrix_prompt' if @shared_scratch
@@ -825,7 +831,7 @@ module Citron
       if !head && rank==256 && streams==4 && @emb==2048 && up[1].type=='Q8_0'
         if @batch >= 128
           low_q = @quantized.fetch(low)
-          @prefill_mix[gates] = [up.first,low_q]
+          @prefill_mix[gates] = [up.first,low_q] if @matrix
           tensor = weight("#{down_name}.weight")[1]
           if tensor.type == 'Q8_0' && tensor.dims == [8192,260]
             @mixer_down_q8[down] = low_q

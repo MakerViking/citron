@@ -11,6 +11,7 @@ module Citron
       sampling ||= Sampling.for_prompt(text, draft: draft, **sampling_options)
       start = clock
       model = GGUF.new(path)
+      Compute.gpu_index = gpu_index
       capacity = context_size || 262_144
       validate_model(model, capacity)
       vocab = Vocab.open(path)

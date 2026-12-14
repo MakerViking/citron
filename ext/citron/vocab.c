@@ -70,8 +70,16 @@ static VALUE piece(VALUE self, VALUE model, VALUE token) {
     return result;
 }
 
+// Every generated token passes through here first. An ID outside the
+// vocabulary (0xFFFFFFFF is the GPU argmax/top-k "no winner" sentinel) means
+// the logits were non-finite, so stop with a clear error instead of a
+// RangeError or emitting garbage.
 static VALUE eog(VALUE self, VALUE model, VALUE token) {
-    return llama_vocab_is_eog(vocabulary(model), NUM2INT(token)) ? Qtrue : Qfalse;
+    const struct llama_vocab *v = vocabulary(model);
+    long long id = NUM2LL(token);
+    if (id < 0 || id >= llama_vocab_n_tokens(v))
+        rb_raise(rb_eRuntimeError, "GPU produced invalid token %lld (non-finite logits); generation aborted", id);
+    return llama_vocab_is_eog(v, (llama_token)id) ? Qtrue : Qfalse;
 }
 
 void citron_init_vocab(VALUE citron) {

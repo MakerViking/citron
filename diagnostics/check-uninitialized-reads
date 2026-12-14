@@ -44,7 +44,7 @@ module RecordTemporaryRegion
   end
 
   # Which packed temporaries does each decode dispatch touch?
-  def dispatch_operands
+  def decode_operands
     placed = (@temporary_placements || {}).map { |addr,loc| [loc, loc+@temporary.fetch(addr)] }
     @dispatches.each_with_index.map do |(kernel,groups,args),i|
       words = args.select { |a| placed.any? { |s,e| a >= s && a < e } }
@@ -106,7 +106,7 @@ graph.run(resident: true) do |ctx, arena, device|
   end
   puts "FAIL: decode read stale temporaries at words #{culprits.map { |a,b| "#{a}...#{b}" }.join(', ')}"
   kernels = graph.instance_variable_get(:@prompt_kernels)
-  graph.dispatch_operands.each do |i, kernel, op, words|
+  graph.decode_operands.each do |i, kernel, op, words|
     hit = words.select { |w| culprits.any? { |a,b| w >= a-8192 && w < b } }
     next if hit.empty?
     puts "  dispatch #{i}: kernel #{kernel} op #{op} operands near the culprit: #{hit.join(' ')}"

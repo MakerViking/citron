@@ -203,9 +203,7 @@ vk.open((rdna2+count*pools)*4, File.expand_path('../build/decode_qwen4.spv', __d
     diffs = a.zip(b).count { |x,y| x != y }
     worst = a.zip(b).map { |x,y| (x-y).abs }.max
     worst_rel = a.zip(b).map { |x,y| x == y ? 0.0 : (x-y).abs/[y.abs,1e-30].max }.max
-    message = "#{name} differs from scalar replay in #{diffs}/#{a.size} scores (max abs %.3g, max rel %.3g)" % [worst,worst_rel]
-    abort message unless ENV['CITRON_ALLOW_SCORE_ROUNDING'] == '1'
-    warn message
+    abort "#{name} differs from scalar replay in #{diffs}/#{a.size} scores (max abs %.3g, max rel %.3g)" % [worst,worst_rel]
   end
 end
 puts 'tiled pool scores and causal tails matched scalar replay'

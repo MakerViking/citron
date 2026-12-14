@@ -76,18 +76,14 @@ void citron_workspace_masks(Compute *c, uint32_t private_mask, uint32_t shared_m
     c->shared_mask = shared_mask;
 }
 
-/* SPIR-V declares its capabilities first. Refuse cooperative-matrix modules
- * (capability 6022) on devices without VK_KHR_cooperative_matrix, such as
- * RDNA2, instead of handing the driver an invalid module. */
+/* A SPIR-V module declares every capability (OpCapability, opcode 17) before
+ * any other instruction. Refuse cooperative-matrix modules (capability 6022)
+ * on devices without matrix cores, such as RDNA2, instead of handing the
+ * driver an invalid module. */
 static int uses_cooperative_matrix(const uint32_t *code, size_t length) {
     size_t words = length / 4;
-    for (size_t i = 5; i < words;) {
-        uint32_t op = code[i] & 0xffff, n = code[i] >> 16;
-        if (!n) break;
-        if (op == 17 && i + 1 < words && code[i+1] == 6022) return 1;
-        if (op != 17 && op != 10 && op != 11 && op != 14 && op != 15 && op != 16 && op != 3 && op != 5 && op != 6 && op != 7) break;
-        i += n;
-    }
+    for (size_t i = 5; i + 1 < words && (code[i] & 0xffff) == 17 && code[i] >> 16; i += code[i] >> 16)
+        if (code[i+1] == 6022) return 1;
     return 0;
 }
 
@@ -193,7 +189,7 @@ static int device_rank(const VkPhysicalDeviceProperties *props) {
 static VkResult select_gpu(VkInstance instance, int index, VkPhysicalDevice *gpu,
                            VkPhysicalDeviceProperties *props, char *error) {
     VkResult rc;
-    int found = 0;
+    int best = 0;
     do {
         uint32_t count = 0;
         rc = vkEnumeratePhysicalDevices(instance, &count, NULL);
@@ -203,7 +199,6 @@ static VkResult select_gpu(VkInstance instance, int index, VkPhysicalDevice *gpu
         if (!devices) return VK_ERROR_OUT_OF_HOST_MEMORY;
         rc = vkEnumeratePhysicalDevices(instance, &count, devices);
         if (rc == VK_SUCCESS) {
-            int best = 0;
             for (uint32_t i = 0; i < count; ++i) {
                 if (index >= 0 && i != (uint32_t)index) continue;
                 VkPhysicalDeviceProperties p;
@@ -217,14 +212,13 @@ static VkResult select_gpu(VkInstance instance, int index, VkPhysicalDevice *gpu
                     best = rank;
                     *gpu = devices[i];
                     *props = p;
-                    found = 1;
                 }
             }
         }
         free(devices);
     } while (rc == VK_INCOMPLETE);
     if (rc != VK_SUCCESS) return rc;
-    if (found) return VK_SUCCESS;
+    if (best) return VK_SUCCESS;
     if (!error[0]) {
         if (index >= 0)
             snprintf(error, VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128, "Vulkan GPU index %d was not found", index);
@@ -232,6 +226,28 @@ static VkResult select_gpu(VkInstance instance, int index, VkPhysicalDevice *gpu
             strcpy(error, "No discrete AMD Radeon GPU is visible to Vulkan");
     }
     return VK_ERROR_INITIALIZATION_FAILED;
+}
+
+/* Matrix cores: VK_KHR_cooperative_matrix plus the FP16 arithmetic and 16-bit
+ * storage its kernels use. The probe and device creation must agree, or the
+ * schedule builder would pick kernels the device then refuses. */
+static int cooperative_supported(VkPhysicalDevice gpu) {
+    uint32_t n = 0;
+    int has_extension = 0;
+    vkEnumerateDeviceExtensionProperties(gpu, NULL, &n, NULL);
+    VkExtensionProperties *ext = calloc(n ? n : 1, sizeof(*ext));
+    if (ext && vkEnumerateDeviceExtensionProperties(gpu, NULL, &n, ext) == VK_SUCCESS)
+        for (uint32_t i = 0; i < n; ++i)
+            if (!strcmp(ext[i].extensionName, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME)) has_extension = 1;
+    free(ext);
+    if (!has_extension) return 0;
+    VkPhysicalDeviceCooperativeMatrixFeaturesKHR matrix = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
+    VkPhysicalDeviceVulkan12Features v12 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = &matrix};
+    VkPhysicalDeviceVulkan11Features v11 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, .pNext = &v12};
+    VkPhysicalDeviceFeatures2 features = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &v11};
+    vkGetPhysicalDeviceFeatures2(gpu, &features);
+    return matrix.cooperativeMatrix && v12.shaderFloat16 && v11.storageBuffer16BitAccess;
 }
 
 /* Report what the schedule builder needs before any arena exists: whether the
@@ -251,22 +267,15 @@ int citron_probe(int gpu_index, CitronProbe *out, char device_error[VK_MAX_PHYSI
     if (rc == VK_SUCCESS) {
         memcpy(out->name, props.deviceName, sizeof(out->name));
         out->device_id = props.deviceID;
-        VkPhysicalDeviceCooperativeMatrixFeaturesKHR matrix = {
-            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
-        VkPhysicalDeviceFeatures2 features = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &matrix};
-        vkGetPhysicalDeviceFeatures2(gpu, &features);
         uint32_t n = 0;
         vkEnumerateDeviceExtensionProperties(gpu, NULL, &n, NULL);
         VkExtensionProperties *ext = calloc(n ? n : 1, sizeof(*ext));
-        int has_matrix = 0, has_budget = 0;
-        if (ext && vkEnumerateDeviceExtensionProperties(gpu, NULL, &n, ext) == VK_SUCCESS) {
-            for (uint32_t i = 0; i < n; ++i) {
-                if (!strcmp(ext[i].extensionName, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME)) has_matrix = 1;
+        int has_budget = 0;
+        if (ext && vkEnumerateDeviceExtensionProperties(gpu, NULL, &n, ext) == VK_SUCCESS)
+            for (uint32_t i = 0; i < n; ++i)
                 if (!strcmp(ext[i].extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME)) has_budget = 1;
-            }
-        }
         free(ext);
-        out->cooperative = has_matrix && matrix.cooperativeMatrix;
+        out->cooperative = cooperative_supported(gpu);
         VkPhysicalDeviceMemoryBudgetPropertiesEXT budget = {
             .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
         VkPhysicalDeviceMemoryProperties2 mem = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2,
@@ -347,7 +356,7 @@ int citron_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t le
         features.pNext = &v11;
         vkGetPhysicalDeviceFeatures2(gpu, &features);
         if (workspace_bytes && !v12.shaderStorageBufferArrayNonUniformIndexing) { rc = VK_ERROR_FEATURE_NOT_PRESENT; goto fail; }
-        int cooperative = matrix.cooperativeMatrix && v12.shaderFloat16 && v11.storageBuffer16BitAccess;
+        int cooperative = cooperative_supported(gpu);
         c->cooperative = cooperative;
         matrix.cooperativeMatrixRobustBufferAccess = VK_FALSE;
         /* RDNA2 kernels use packed FP16 and 8/16-bit storage without matrix cores. */

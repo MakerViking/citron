@@ -2,6 +2,9 @@
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_KHR_shader_subgroup_shuffle_relative : require
 #include "private_words.glsl"
+// -DRDNA2_KEYS builds qwen4_scores_rdna2: the same per-lane arithmetic, so
+// the scores are bit-identical, but the key loop is unrolled (no dynamic
+// register indexing) and each lane's eight key words are contiguous in LDS.
 #ifndef QUERY_ROWS
 #define QUERY_ROWS 32
 #endif
@@ -32,14 +35,24 @@ void main() {
     }
     for(uint base=gl_WorkGroupID.x*16;base<end;base+=gl_NumWorkGroups.x*16) {
         uint count=min(16,end-base);
+#ifdef RDNA2_KEYS
+        // Each lane's eight key words are contiguous: [lane*8+j*2+side].
+        for(uint i=tid;i<count*64;i+=gl_WorkGroupSize.x) keys[i/64][(i%8)*8+(i%64)/16*2+(i/8)%2]=private_words[p.keys+base*64+i];
+#else
         for(uint i=tid;i<count*64;i+=gl_WorkGroupSize.x) keys[i/64][i%64]=private_words[p.keys+base*64+i];
+#endif
         barrier();
         for(uint k=0;k<count;k++) {
             vec4 partial[2];
             [[unroll]] for(uint side=0;side<2;side++) {
                 precise vec4 s=vec4(0);
+#ifdef RDNA2_KEYS
+                [[unroll]] for(uint j=0;j<4;j++) {
+                    vec2 key=unpackHalf2x16(keys[k][lane*8+j*2+side]);
+#else
                 [[dont_unroll]] for(uint j=0;j<4;j++) {
                     vec2 key=unpackHalf2x16(keys[k][j*16+side*8+lane]);
+#endif
                     [[unroll]] for(uint h=0;h<4;h++) s[h]+=fma(key.y,query[side][h][j].y,key.x*query[side][h][j].x);
                 }
                 partial[side]=s;

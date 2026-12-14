@@ -13,7 +13,7 @@ module Citron
       start = clock
       model = GGUF.new(path)
       Compute.gpu_index = gpu_index
-      capacity = context_size || fit_context(model, prefill_batch || Qwen4.prefill_batch(Fit::DEFAULT_CONTEXT, model: model, capacity: Fit::DEFAULT_CONTEXT, verifier: !!draft, looped: looped), draft: draft)
+      capacity = context_size || fit_context(model, prefill_batch, draft: draft, looped: looped)
       validate_model(model, capacity)
       vocab = Vocab.open(path)
       ids = Vocab.tokens(vocab, sampling.format_prompt(text))
@@ -29,7 +29,8 @@ module Citron
 
     # Without --context-size, use the largest context whose device layout fits
     # the VRAM the driver can still give us (upstream: always 262,144).
-    def fit_context(model, batch, draft: nil)
+    def fit_context(model, batch = nil, draft: nil, looped: nil)
+      batch ||= Qwen4.prefill_batch(Fit::DEFAULT_CONTEXT, model: model, capacity: Fit::DEFAULT_CONTEXT, verifier: !!draft, looped: looped)
       capacity, bytes, budget = Fit.context(model, batch, draft: draft)
       warn 'context %d tokens (%.2f GiB of a %.2f GiB VRAM budget at prefill batch %d%s; set --context-size to override)' %
         [capacity, bytes/1024.0**3, budget/1024.0**3, batch, draft ? ', including the DFlash2 verifier and drafter' : '']

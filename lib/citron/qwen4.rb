@@ -72,12 +72,7 @@ module Citron
       super(*args, batch: batch, **kwargs)
       # Placement already built and marked the decode sequence when it packed
       # temporaries, before their addresses could coincide.
-      if @decode_dispatches
-        @dispatches = @decode_dispatches
-      else
-        @dispatches = scalar_operations
-        mark_independent_projections(@dispatches) { |op| [op[0],op[2]] }
-      end
+      @dispatches = @decode_dispatches || decode_sequence
       if ENV['CITRON_PROFILE_GATE_REPLAY']=='1'
         # The immediate replay overwrites the same gate output. Give it a
         # separate timing label so each layer is its own cache-reuse control.
@@ -376,7 +371,7 @@ module Citron
           if n >= 32 || (@shared_scratch && @saving_prefix && n.between?(2,8))
             _,query,pooled,_,position,keep = score_args
             params = [query+start*512,pooled,scores,position+start,keep,@strides.fetch(scores),n]
-            shader,rows = n < 32 ? ['qwen4_scores_short',8] : @matrix ? ['qwen4_scores_matrix',16] : [rdna2_scores_kernel,32]
+            shader,rows = n < 32 ? ['qwen4_scores_short',8] : @matrix ? ['qwen4_scores_matrix',16] : ['qwen4_scores_rdna2',32]
             @prompt_dispatches << [prompt_kernel(shader),params.pack('L*').ljust(64,"\0"),256,(n+rows-1)/rows]
           else
             super(0,score_groups,score_args,start,n)
@@ -389,17 +384,13 @@ module Citron
       super
     end
 
-    # Without matrix cores, the FP32 32-row scorer replaces qwen4_scores_matrix.
-    # qwen4_scores_rdna2 computes qwen4_scores_prompt's scores bit for bit
-    # with an unrolled key loop.
-    def rdna2_scores_kernel = ENV.fetch('CITRON_RDNA2_SCORER','qwen4_scores_rdna2')
-
     # Rows of pooled indexer scores per scoring window. Each window is scored
     # and then selected before the next one reuses the buffer. RDNA2's FP32
     # scorer needs wider windows than the matrix scorer to amortize its query
-    # loads and dispatch.
-    RDNA2_SCORE_ROWS = Integer(ENV.fetch('CITRON_RDNA2_SCORE_ROWS','256'))
-    def score_rows = [@matrix ? 64 : RDNA2_SCORE_ROWS, @batch].min
+    # loads and dispatch. Without matrix cores, qwen4_scores_rdna2 (FP32, 32
+    # rows) replaces qwen4_scores_matrix and computes qwen4_scores_prompt's
+    # scores bit for bit with an unrolled key loop.
+    def score_rows = [@matrix ? 64 : 256, @batch].min
 
     # Retain each selected position's softmax weight once. Four value sums per
     # channel preserve the scalar tile order while avoiding a 256-channel
@@ -408,28 +399,32 @@ module Citron
       q, k, v, scratch, last, dim, kvheads, repeats, tiles, selected = args
       return super unless @batch >= 32 && @sparse && dim == 256 && repeats % 8 == 0 && tiles <= 132 && merge.first == 13
       heads = kvheads * repeats
-      if repeats == 8 && !@matrix && RDNA2_ATTENTION
-        schedule_rdna2_attention(q, k, v, scratch, last, selected, tiles, heads, kvheads, merge)
-        return
-      end
-      if repeats == 8 && @batch >= 512 && @matrix
-        # Independent tokens supply enough work to finish each K/V head in one group.
-        params = [q,k,v,merge[3],last,selected,merge[2],heads,kvheads,@strides.fetch(selected)]
-        @prompt_dispatches << [prompt_kernel('qwen4_sparse_gated'),params.pack('L*').ljust(64,"\0"),[1,kvheads],@batch]
-        return
-      end
-      if repeats == 8 && @batch >= 64 && @matrix
-        splits = (tiles+7)/8
-        stride = heads*splits*258
-        slots = [@batch,@strides.fetch(scratch)*@partial_slots.fetch(scratch)/stride].min
-        (0...@batch).step(slots) do |first|
-          count = [slots,@batch-first].min
-          params = [q,k,v,scratch,last,selected,splits,heads,kvheads,@strides.fetch(selected),stride,first]
-          @prompt_dispatches << [prompt_kernel('qwen4_sparse_matrix'),params.pack('L*').ljust(64,"\0"),[splits,kvheads],count]
-          final = [scratch,merge[2],merge[3],last,stride,first,heads,splits]
-          @prompt_dispatches << [prompt_kernel('qwen4_sparse_matrix_end'),final.pack('L*').ljust(64,"\0"),heads,count]
+      if repeats == 8
+        # RDNA2 has no matrix cores: qwen4_sparse_dot4 reads each selected K/V
+        # row once for all eight query heads, and its split form merges
+        # 128-position parts through the same qwen4_sparse_matrix_end.
+        gated, split, gated_batch, split_batch = @matrix ?
+          ['qwen4_sparse_gated','qwen4_sparse_matrix',512,64] :
+          ['qwen4_sparse_dot4','qwen4_sparse_dot4_split',256,32]
+        if @batch >= gated_batch
+          # Independent tokens supply enough work to finish each K/V head in one group.
+          params = [q,k,v,merge[3],last,selected,merge[2],heads,kvheads,@strides.fetch(selected)]
+          @prompt_dispatches << [prompt_kernel(gated),params.pack('L*').ljust(64,"\0"),[1,kvheads],@batch]
+          return
         end
-        return
+        if @batch >= split_batch
+          splits = (tiles+7)/8
+          stride = heads*splits*258
+          slots = [@batch,@strides.fetch(scratch)*@partial_slots.fetch(scratch)/stride].min
+          (0...@batch).step(slots) do |first|
+            count = [slots,@batch-first].min
+            params = [q,k,v,scratch,last,selected,splits,heads,kvheads,@strides.fetch(selected),stride,first]
+            @prompt_dispatches << [prompt_kernel(split),params.pack('L*').ljust(64,"\0"),[splits,kvheads],count]
+            final = [scratch,merge[2],merge[3],last,stride,first,heads,splits]
+            @prompt_dispatches << [prompt_kernel('qwen4_sparse_matrix_end'),final.pack('L*').ljust(64,"\0"),heads,count]
+          end
+          return
+        end
       end
       factors = heads * tiles * 18
       stride = factors + heads * 4 * 257
@@ -442,33 +437,6 @@ module Citron
         @prompt_dispatches << [prompt_kernel('qwen4_sparse_value'),params.pack('L*').ljust(64,"\0"),[4,heads/4],count]
         final = [scratch+factors,merge[2],merge[3],stride,first,heads]
         @prompt_dispatches << [prompt_kernel('qwen4_sparse_end'),final.pack('L*').ljust(64,"\0"),heads,count]
-      end
-    end
-
-    # RDNA2 sparse attention (qwen4_sparse_dot4): one workgroup per token and
-    # K/V head reads each selected K/V row once for all eight query heads.
-    # Wide batches give every token one workgroup over all its positions;
-    # narrower ones split positions into 128-row parts merged by
-    # qwen4_sparse_matrix_end. CITRON_RDNA2_ATTENTION=0 restores the
-    # qk/value/end kernels.
-    RDNA2_ATTENTION = ENV.fetch('CITRON_RDNA2_ATTENTION','1') != '0'
-    RDNA2_GATED_BATCH = Integer(ENV.fetch('CITRON_RDNA2_GATED_BATCH','256'))
-
-    def schedule_rdna2_attention(q, k, v, scratch, last, selected, tiles, heads, kvheads, merge)
-      if @batch >= RDNA2_GATED_BATCH
-        params = [q,k,v,merge[3],last,selected,merge[2],heads,kvheads,@strides.fetch(selected)]
-        @prompt_dispatches << [prompt_kernel('qwen4_sparse_dot4'),params.pack('L*').ljust(64,"\0"),[1,kvheads],@batch]
-        return
-      end
-      splits = (tiles+7)/8
-      stride = heads*splits*258
-      slots = [@batch,@strides.fetch(scratch)*@partial_slots.fetch(scratch)/stride].min
-      (0...@batch).step(slots) do |first|
-        count = [slots,@batch-first].min
-        params = [q,k,v,scratch,last,selected,splits,heads,kvheads,@strides.fetch(selected),stride,first]
-        @prompt_dispatches << [prompt_kernel('qwen4_sparse_dot4_split'),params.pack('L*').ljust(64,"\0"),[splits,kvheads],count]
-        final = [scratch,merge[2],merge[3],last,stride,first,heads,splits]
-        @prompt_dispatches << [prompt_kernel('qwen4_sparse_matrix_end'),final.pack('L*').ljust(64,"\0"),heads,count]
       end
     end
 
@@ -597,6 +565,12 @@ module Citron
     # so they apply even when the FFN stays split for diagnostics.
     def scalar_operations = @split_ffn ? apply_row_units(@dispatches, 1) : short_operations(scalar: true)
 
+    def decode_sequence
+      ops = scalar_operations
+      mark_independent_projections(ops) { |op| [op[0],op[2]] }
+      ops
+    end
+
     # Decode, verification rows and short prefill tails run row units: a run
     # of generic ops as fewer dispatches without barriers in between.
     # qwen4_mix_q8, for one, writes the next projection's Q8 input while other
@@ -606,8 +580,7 @@ module Citron
     # schedules, including the short ones, are already among the others.
     def dispatch_schedules
       return super if @row_units.empty?
-      @decode_dispatches = scalar_operations
-      mark_independent_projections(@decode_dispatches) { |op| [op[0],op[2]] }
+      @decode_dispatches = decode_sequence
       [@decode_dispatches.map { |op| [op[2],op[3]] },*super]
     end
 
@@ -742,16 +715,11 @@ module Citron
                   end
           if panel
             blocks,rows,tokens = panel
+            shader = "qwen4_panel#{blocks}_prompt"
             # Without matrix cores, each lane finishes one reduced output.
-            # CITRON_DENSE_BUTTERFLY=0 keeps the original panels.
-            butterfly, rows_per_cluster, positions = BUTTERFLY_PANELS[[args[3], !second.zero?]] unless @matrix || ENV['CITRON_DENSE_BUTTERFLY'] == '0'
-            if butterfly && (@batch % positions).zero?
-              projection = prompt_kernel(butterfly,[first,second])
-              @prompt_dispatches << [projection,args.pack('L16'),(groups+rows_per_cluster-1)/rows_per_cluster,@batch/positions]
-              return
-            end
-            projection = prompt_kernel("qwen4_panel#{blocks}_prompt",[first,second])
-            @prompt_dispatches << [projection,args.pack('L16'),(groups+rows-1)/rows,@batch/tokens]
+            butterfly = BUTTERFLY_PANELS[[args[3], !second.zero?]] unless @matrix
+            shader,rows,tokens = butterfly if butterfly && (@batch % butterfly[2]).zero?
+            @prompt_dispatches << [prompt_kernel(shader,[first,second]),args.pack('L16'),(groups+rows-1)/rows,@batch/tokens]
             return
           end
         end
@@ -789,7 +757,7 @@ module Citron
             @prompt_dispatches << [projection,args.pack('L16'),args[9]/64,segments]
             return
           end
-          if !@matrix && ENV['CITRON_ROUTED_DOT4'] != '0'
+          if !@matrix
             # RDNA2: same arithmetic, cross-lane sums through shared memory.
             # Gate/up covers 8 rows per workgroup, down 32.
             projection = prompt_kernel('qwen4_routed_dot4',[first,second])

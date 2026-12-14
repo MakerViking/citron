@@ -240,28 +240,37 @@ module Citron
     end
 
     # Whether two temporaries are live at the same time in any schedule.
-    def interfere?(a, b, spans)
-      [spans,*@schedule_spans].any? do |s|
-        (x = s[a]) && (y = s[b]) && x[0] <= y[1] && y[0] <= x[1]
+    # Do two temporaries' lifetimes (one span or nil per schedule, generic
+    # order first) overlap in any schedule? Called for every pair of placed
+    # temporaries, so it avoids allocating.
+    def interfere?(mine, theirs)
+      i = 0
+      while i < mine.size
+        x, y = mine[i], theirs[i]
+        return true if x && y && x[0] <= y[1] && y[0] <= x[1]
+        i += 1
       end
+      false
     end
 
     # First fit in the given order: each temporary takes the lowest offset
     # from base that no interfering, already placed temporary occupies.
     def first_fit(order, spans, base)
+      schedules = [spans,*@schedule_spans]
       locations = {}
       regions = []
       stop = base
       order.each do |addr|
         size = @temporary.fetch(addr)
+        mine = schedules.map { |s| s[addr] }
         start = base
-        regions.each do |offset,limit,other|
-          next unless interfere?(addr, other, spans)
+        regions.each do |offset,limit,theirs|
+          next unless interfere?(mine, theirs)
           break if start+size <= offset
           start = [start,limit].max
         end
         finish = start+size
-        regions.insert(regions.bsearch_index { |r| r.first >= start } || regions.size,[start,finish,addr])
+        regions.insert(regions.bsearch_index { |r| r.first >= start } || regions.size,[start,finish,mine])
         locations[addr] = start
         stop = [stop,finish].max
       end
@@ -291,9 +300,9 @@ module Citron
           spans[combined] = [index,index+1] if @temporary.key?(combined)
         end
       end
-      # Inputs are populated before replay and the caller reads the result afterwards.
-      spans.fetch(@input)[0] = 0 if spans.key?(@input)
-      spans.fetch(@output)[1] = @dispatches.size if spans.key?(@output)
+      # Inputs are populated before replay and the caller reads the results afterwards.
+      live_inputs.each { |addr| spans[addr][0] = 0 if spans.key?(addr) }
+      live_outputs.each { |addr| spans[addr][1] = @dispatches.size if spans.key?(addr) }
       @schedule_spans = dispatch_schedules.map { |schedule| phase_spans(schedule, owner) }
       # A temporary that the generic sequence never touches stays live throughout.
       @schedule_spans.each { |s| s.each_key { |addr| spans[addr] ||= [0,@dispatches.size] } }

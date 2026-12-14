@@ -244,11 +244,6 @@ module Citron
       @shared_scratch ? super - [@ple_input] : super
     end
 
-    def pack_temporaries(spans,base)
-      spans.fetch(@ple_input)[0] = 0 if @shared_scratch && @ple_input
-      super
-    end
-
     def build_prompt_schedule
       super
       build_tail_schedules { super }

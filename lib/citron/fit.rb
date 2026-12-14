@@ -18,14 +18,13 @@ module Citron
 
     # Device bytes for the ordinary target (all trunk groups, the output head
     # and the shared prefill workspace) at this capacity and prefill batch.
-    # With a DFlash2 drafter (a path or a DraftGraph), the target is the
+    # With a DFlash2 drafter (a DraftGraph), the target is the
     # verifier, whose groups add per-row prefix states and verification
     # schedules, plus the drafter's device arena (about 450 MiB in all at
     # batch 1024 for the Q8_0 drafter at width eight).
     def target_bytes(model, capacity, batch, draft: nil)
       layers = model.metadata.fetch('qwen4exp.block_count') - model.metadata.fetch('qwen4exp.nextn_predict_layers')
       if draft
-        draft = DraftGraph.new(draft, 8, target: model) unless draft.is_a?(DraftGraph)
         groups = Qwen4VerifierGraph.groups(model, 0...layers, capacity, batch, taps: draft.taps, device_features: true,
                                            prompt_cache_layer: layers-1)
         head = Qwen4VerifierGraph.new(model, [], capacity, batch: 8, logits: true)
@@ -38,22 +37,21 @@ module Citron
       groups.sum(&:resident_arena_bytes) + head.resident_arena_bytes + groups.first.workspace_bytes.to_i + extra
     end
 
-    def budget_bytes(gpu_index = Compute.gpu_index)
+    def budget_bytes
       if (mib = ENV['CITRON_VRAM_BUDGET_MIB'])
         return Integer(mib) * 1024**2
       end
-      info = Compute.device_info(gpu_index)
-      info.fetch(:vram_budget) - MARGIN
+      Compute.device_info.fetch(:vram_budget) - MARGIN
     end
 
-    # Largest multiple of STEP up to the requested context whose target layout
-    # fits the budget. Returns [capacity, bytes, budget].
-    def context(model, batch, requested: DEFAULT_CONTEXT, gpu_index: Compute.gpu_index, draft: nil)
-      draft = DraftGraph.new(draft, 8, target: model) if draft && !draft.is_a?(DraftGraph)
+    # Largest multiple of STEP up to the default context whose target layout
+    # fits the budget. draft is the drafter's path. Returns [capacity, bytes, budget].
+    def context(model, batch, draft: nil)
+      draft = DraftGraph.new(draft, 8, target: model) if draft
       sizes = {}
       bytes_at = ->(capacity) { sizes[capacity] ||= target_bytes(model, capacity, batch, draft: draft) }
-      limit = [requested, model.metadata.fetch('qwen4exp.context_length')].min
-      budget = budget_bytes(gpu_index)
+      limit = [DEFAULT_CONTEXT, model.metadata.fetch('qwen4exp.context_length')].min
+      budget = budget_bytes
       bytes = bytes_at.(limit)
       return [limit, bytes, budget] if bytes <= budget
       low, high = STEP, (limit / STEP) * STEP
@@ -61,8 +59,10 @@ module Citron
       raise ArgumentError, format('the model needs %.2f GiB of VRAM but only %.2f GiB is available',
                                   low_bytes / 1024.0**3, budget / 1024.0**3) if low_bytes > budget
       # Device bytes grow linearly with capacity (K/V, pooled keys, scores), so
-      # interpolate, then confirm against the exact layout.
-      slope = (bytes_at.(low + STEP) - low_bytes).to_f / STEP
+      # interpolate between the two layouts already built, then confirm against
+      # the exact layout. Bytes are monotonic in capacity, so the walk below
+      # finds the largest fitting step whatever the guess.
+      slope = (bytes - low_bytes).to_f / (limit - low)
       guess = (low + ((budget - low_bytes) / slope).floor / STEP * STEP).clamp(low, high)
       guess -= STEP while guess > low && bytes_at.(guess) > budget
       guess += STEP while guess + STEP <= high && bytes_at.(guess + STEP) <= budget

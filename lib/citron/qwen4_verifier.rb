@@ -89,11 +89,6 @@ module Citron
     def compact_tap? = @shared_scratch && @device_features && @batch > 2048 && @tap
     def pinned_temporaries = compact_tap? ? super : super + [@tap].compact
 
-    def pack_temporaries(spans,base)
-      spans.fetch(@tap)[1] = @dispatches.size if compact_tap?
-      super
-    end
-
     def live_outputs = [*super,@tap].compact
 
     def relocate_extra_inputs(resolve)

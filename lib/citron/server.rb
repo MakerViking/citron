@@ -92,11 +92,10 @@ module Citron
       @defaults = Sampling.new(reasoning: reasoning, draft: draft, **sampling_options)
       @model = GGUF.new(path)
       Compute.gpu_index = gpu_index
-      @capacity = context_size || Generation.fit_context(@model, Qwen4.prefill_batch(Fit::DEFAULT_CONTEXT, model: @model, capacity: Fit::DEFAULT_CONTEXT, verifier: !!draft, looped: looped), draft: draft)
+      @capacity = context_size || Generation.fit_context(@model, draft: draft, looped: looped)
       Generation.validate_model(@model, @capacity)
       @name = @model.metadata.fetch('general.name', File.basename(path, '.gguf'))
       @draft, @gpu_index = draft, gpu_index
-      Compute.gpu_index = gpu_index
       @vocab = Vocab.open(path)
       @end_thinking = Vocab.tokens(@vocab, '</think>').fetch(0)
       @tool_start, @tool_end = %w[<tool_call> </tool_call>].map { |s| Vocab.tokens(@vocab,s).fetch(0) }

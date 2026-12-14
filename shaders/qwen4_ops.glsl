@@ -13,9 +13,9 @@ void pool_index_key() {
         for(uint i=lane;i<512;i+=64) w[p.m+i]=w[p.b+i];
 #endif
     if(slot!=3) return;
-    float ss=0;
+    precise float ss=0;
     for(uint i=lane;i<128;i+=64) {
-        float v=0.25*(readf(p.b+i)+readf(p.b+128+i)+readf(p.b+256+i)+readf(p.a+i));
+        precise float v=0.25*(readf(p.b+i)+readf(p.b+128+i)+readf(p.b+256+i)+readf(p.a+i));
         pooled_dims[i]=v; ss+=v*v;
     }
     write_pool(ss,pos,p.c,p.e,p.f,p.g,p.h);
@@ -33,9 +33,9 @@ void pool_index_key_rows() {
         for(uint i=lane;i<128;i+=64) w[p.m+s*128+i]=w[src+i];
     }
     if(slot!=3) return;
-    float ss=0;
+    precise float ss=0;
     for(uint i=lane;i<128;i+=64) {
-        float v=0.25*(readf(p.m+i)+readf(p.m+128+i)+readf(p.m+256+i)+readf(p.a+i));
+        precise float v=0.25*(readf(p.m+i)+readf(p.m+128+i)+readf(p.m+256+i)+readf(p.a+i));
         pooled_dims[i]=v; ss+=v*v;
     }
     write_pool(ss,pos,p.c,p.e,p.f,p.g,p.h);
@@ -47,12 +47,15 @@ void score_pools() {
     if(n<=p.e) return;
     for(uint first=row*4;first<n;first+=gl_NumWorkGroups.x*4) {
         uint block=first+lane/16, t=lane%16;
-        vec4 s=vec4(0);
+        // Explicit, `precise` arithmetic: the prompt and verification scorers
+        // (qwen4_scores_prompt, _short, _rdna2) must match it bit for bit,
+        // whatever the compiler would otherwise fuse or reassociate.
+        precise vec4 s=vec4(0);
         if(block<n) for(uint j=t;j<64;j+=16) {
             vec2 key=unpackHalf2x16(w[p.b+block*64+j]);
             for(uint h=0;h<4;h++) {
                 uint q=p.a+h*128+2*j;
-                s[h]+=dot(key,vec2(readf(q),readf(q+1)));
+                s[h]+=fma(key.y,readf(q+1),key.x*readf(q));
             }
         }
         // The first lane of each 16-lane cluster consumes the same reduction

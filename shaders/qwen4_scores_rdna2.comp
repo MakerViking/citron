@@ -18,6 +18,8 @@ shared float scores[QUERY_ROWS][17];
 
 // Eight lanes score four heads of one query. Combine the two partials
 // eight lanes apart first, as in the original 16-lane reduction.
+// Decode's op 30 (score_pools) must produce the same bits: both use explicit,
+// `precise` arithmetic, so the compiler cannot fuse or reassociate them apart.
 void main() {
     uint tid=gl_LocalInvocationIndex, query_row=tid/8, lane=tid%8;
     uint first=gl_WorkGroupID.y*QUERY_ROWS, token=first+query_row;
@@ -32,7 +34,6 @@ void main() {
             }
         }
     }
-    float zero=uintBitsToFloat(p.count>>31);
     for(uint base=gl_WorkGroupID.x*16;base<end;base+=gl_NumWorkGroups.x*16) {
         uint count=min(16,end-base);
         for(uint i=tid;i<count*64;i+=gl_WorkGroupSize.x) keys[i/64][(i%8)*8+(i%64)/16*2+(i/8)%2]=private_words[p.keys+base*64+i];
@@ -40,16 +41,14 @@ void main() {
         for(uint k=0;k<count;k++) {
             vec4 partial[2];
             [[unroll]] for(uint side=0;side<2;side++) {
-                // A zero the compiler cannot fold keeps the first dot product in
-                // the same fused order as the rolled loop.
-                vec4 s=vec4(zero);
+                precise vec4 s=vec4(0);
                 [[unroll]] for(uint j=0;j<4;j++) {
                     vec2 key=unpackHalf2x16(keys[k][lane*8+j*2+side]);
-                    [[unroll]] for(uint h=0;h<4;h++) s[h]+=dot(key,query[side][h][j]);
+                    [[unroll]] for(uint h=0;h<4;h++) s[h]+=fma(key.y,query[side][h][j].y,key.x*query[side][h][j].x);
                 }
                 partial[side]=s;
             }
-            vec4 s=partial[0]+partial[1];
+            precise vec4 s=partial[0]+partial[1];
             [[unroll]] for(uint step=4;step!=0;step/=2) s+=subgroupShuffleDown(s,step);
             if(lane==0) {
                 s=max(s,vec4(0));

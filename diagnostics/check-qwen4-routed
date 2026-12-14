@@ -117,7 +117,8 @@ used = model.metadata.fetch('qwen4exp.expert_used_count')
 CHUNK = Integer(ENV.fetch('CHUNK',1024))
 SEG = Integer(ENV.fetch("SEG",64))
 layers = ARGV.empty? ? [0,1,3,5,7,13,40] : ARGV.map { |s| Integer(s) }
-candidates = ENV.fetch('CANDIDATES','qwen4_routed_dot4').split(',')
+# Append @32 to request a wave32 pipeline; qwen4_routed_dot4 requires it.
+candidates = ENV.fetch('CANDIDATES','qwen4_routed_dot4@32').split(',')
 reps = Integer(ENV.fetch('REPS',5))
 tables = File.binread('build/iq-tables.bin')
 failed = false

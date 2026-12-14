@@ -4,7 +4,12 @@ const uint F16=1, IQ2=2, IQ3_XXS=3, IQ3_S=4, I8=5, Q4=6;
 
 uint negate_bytes(uint v,uint signs) {
     uint sign=((signs&15)*0x00204081u)&0x01010101u;
+#ifdef FULL_RATE_NEGATE
+    // sign*255 without a quarter-rate 32-bit multiply (bytes cannot borrow).
+    return (v^((sign<<8)-sign))+sign;
+#else
     return (v^(sign*255))+sign;
+#endif
 }
 
 uvec2 grid_octet(uint format,uint header,uint signs,uint lo,uint hi,uint j) {

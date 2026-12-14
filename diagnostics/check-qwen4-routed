@@ -1,0 +1,256 @@
+#!/usr/bin/env ruby
+# Differential check and timing of routed-expert prefill kernels on real
+# routing. Captures the layer-7 router selection and gate/up Q8 input for the
+# first 8,192 prompt tokens (cached on disk), then replays expert-sorted
+# 64-assignment segments in 1,024-token chunks against the compact weights of
+# chosen layers. Every candidate kernel must match qwen4_segment_prompt bit for
+# bit for gate/up (hidden float output), the fused hidden Q8 (against the
+# prepare kernel) and down.
+#
+# usage: check-qwen4-routed MODEL.gguf PROMPT.txt [layers...]
+require 'digest'
+require 'fileutils'
+require_relative '../lib/citron/qwen4'
+require_relative '../lib/citron/native'
+
+CAPTURE_LAYER = 7
+
+class RoutingCapture < Citron::Qwen4
+  attr_reader :ranges
+
+  def extra_transfer_ranges
+    weight = @weights["blk.#{CAPTURE_LAYER}.ffn_gate_exps.weight"]&.first
+    return [] unless weight
+    op = @prompt_dispatches.find do |kernel,params,*|
+      @prompt_kernels.key(kernel)&.first == 'qwen4_expert_tile4' && params.unpack1('L',offset:16) == weight
+    end
+    raise 'missing gate and up dispatch' unless op
+    @capture_params = op[1]
+    args = @capture_params.unpack('L16')
+    @ranges = [[args[10],@batch*args[14]], [args[1],@batch*args[3]/32*10]]
+  end
+
+  def record_grid(ctx,kernel,params,groups,batch,independent=false)
+    if params.equal?(@capture_params)
+      @ranges.each { |addr,words| Citron::Compute.output(ctx,addr*4,words*4) }
+    end
+    super
+  end
+end
+
+def capture(model, tokens)
+  embedding = Citron::Qwen4Embedding.new(model)
+  a,b = [0,4].map { |i| RoutingCapture.new(model,i...i+4,16384,batch:256) }
+  captured = [String.new(encoding:Encoding::BINARY),String.new(encoding:Encoding::BINARY)]
+  a.run(resident:true,readback:false) do |ctx_a,mem_a,device|
+    warn device
+    b.run(resident:true,previous:[ctx_a,a.output],readback:false) do |ctx_b,mem_b,_|
+      chain = [ctx_a,ctx_b]
+      tokens.each_slice(256).with_index do |chunk,i|
+        input,ple = embedding.tokens(chunk)
+        mem_a[a.input*4,input.bytesize] = input
+        positions = (256*i...256*(i+1)).to_a.pack('L*')
+        [[a,mem_a],[b,mem_b]].each do |graph,mem|
+          mem[graph.position*4,positions.bytesize] = positions
+          mem[graph.ple_input*4,ple.bytesize] = ple if graph.ple_input
+        end
+        Citron::Compute.check(Citron::Compute.run_chain(chain,2,1))
+        b.ranges.each_with_index { |(addr,words),j| captured[j] << mem_b[addr*4,words*4] }
+      end
+    end
+  end
+  [captured.first.unpack('L*'),captured.last]
+ensure
+  embedding&.close
+end
+
+# Mirrors op 38: per chunk, each expert's assignments in token order, split
+# into segments of at most 64. Descriptors hold count<<24 | offset.
+def segment_order(ids, used, experts, chunk)
+  order = []
+  grids = []
+  ids.each_slice(chunk*used).with_index do |jobs,i|
+    start = order.size
+    by_expert = Array.new(experts) { [] }
+    jobs.each_with_index { |expert,j| by_expert.fetch(expert) << i*chunk*used+j }
+    offset = 0
+    by_expert.each do |assigned|
+      assigned.each_slice(SEG) do |segment|
+        order << (segment.size << 24 | offset)
+        offset += segment.size
+      end
+    end
+    # Optionally schedule the longest segments first.
+    order[start..] = order[start..].sort_by { |d| -(d >> 24) } if ENV['BIG_FIRST']
+    grids << [start,order.size-start]
+    by_expert.each { |assigned| order.concat(assigned) }
+  end
+  [order,grids]
+end
+
+def spv(name) = File.binread("build/#{name}.spv")
+
+def median(times) = times.sort[times.size/2]
+
+model_path, prompt = ARGV.shift(2)
+abort "usage: #{$0} MODEL.gguf PROMPT.txt [layers...]" unless prompt
+model = Citron::GGUF.new(File.expand_path(model_path))
+Dir.chdir(File.expand_path('..',__dir__))
+cache = "/tmp/citron-routed-capture-L#{CAPTURE_LAYER}-#{Digest::SHA256.file(prompt).hexdigest[0,12]}.bin"
+if File.file?(cache)
+  ids,input = Marshal.load(File.binread(cache))
+else
+  vocab = Citron::Vocab.open(model.path)
+  begin
+    tokens = Citron::Vocab.tokens(vocab,File.binread(prompt)).first(8192)
+  ensure
+    Citron::Vocab.close(vocab)
+  end
+  abort 'expected at least 8192 prompt tokens' unless tokens.size == 8192
+  ids,input = capture(model,tokens)
+  File.binwrite(cache,Marshal.dump([ids,input]))
+end
+ENV['CITRON_PROFILE'] = '1'
+
+vk = Citron::Compute
+used = model.metadata.fetch('qwen4exp.expert_used_count')
+CHUNK = Integer(ENV.fetch('CHUNK',1024))
+SEG = Integer(ENV.fetch("SEG",64))
+layers = ARGV.empty? ? [0,1,3,5,7,13,40] : ARGV.map { |s| Integer(s) }
+candidates = ENV.fetch('CANDIDATES','qwen4_routed_dot4').split(',')
+reps = Integer(ENV.fetch('REPS',5))
+tables = File.binread('build/iq-tables.bin')
+failed = false
+
+layers.each do |layer|
+  gate,up,down = %w[gate up down].map { |n| model.tensors.fetch("blk.#{layer}.ffn_#{n}_exps.weight") }
+  cols,rows,experts = gate.dims
+  order,grids = segment_order(ids,used,experts,CHUNK)
+  jobs = ids.size
+  fmt = ->(t) { Citron::Qwen4::TILES.fetch(t.type).first }
+  layout = ->(t) { Citron::Qwen4::TILES.fetch(t.type).last }
+  stride = ->(t) { Citron::Weights.row_size(t)*t.dims[1]/4 }
+  # Arena layout in words.
+  xi = tables.bytesize/4
+  idbase = xi+input.bytesize/4
+  index = idbase+ids.size
+  wg = index+order.size
+  wu = wg+stride[gate]*experts
+  wd = wu+stride[up]*experts
+  hidden = wd+stride[down]*experts         # float [job][rows]
+  hq = hidden+jobs*rows                    # Q8 of hidden via prepare [job][rows/32][10]
+  out = hq+jobs*rows/32*10                 # down output float [job][cols]
+  cand_hidden = out+jobs*cols
+  cand_hq = cand_hidden+jobs*rows
+  cand_out = cand_hq+jobs*rows/32*10
+  total = cand_out+jobs*cols
+  vk.open(total*4,'build/prepare.spv') do |ctx,mem|
+    kernels = {}
+    add = lambda do |name,code,specs,wave32|
+      vk.check(vk.public_send(wave32 ? :add_wave32_variant : :add_variant,ctx,code,code.bytesize,specs.size,specs.pack('L*')))
+      kernels[name] = kernels.size+1
+    end
+    add.call(:ref_gu,spv('qwen4_segment_prompt'),[256+fmt[gate],fmt[up]],false)
+    add.call(:ref_down,spv('qwen4_segment_prompt'),[256+512+fmt[down],0],false)
+    candidates.each do |c|
+      wave32 = c.end_with?('@32')
+      name = c.delete_suffix('@32')
+      code = spv(name)
+      add.call([c,:gu],code,[256+fmt[gate],fmt[up]],wave32)
+      add.call([c,:down],code,[256+512+fmt[down],0],wave32)
+    end
+    [[0,tables],[xi,input],[idbase,ids.pack('L*')],[index,order.pack('L*')]].each do |addr,data|
+      mem[addr*4,data.bytesize] = data
+    end
+    File.open(model.path,'rb') do |io|
+      [[gate,wg],[up,wu],[down,wd]].each { |t,addr| Citron::Weights.load(io,t,mem+addr*4,false,tile_words: layout[t]) }
+    end
+    vk.check(vk.upload(ctx))
+    # Dispatch list: [label, kernel, params, gx, gy]
+    dispatches = []
+    gu = ->(outvec,kernel,gx,residual=0) do
+      grids.each do |start,n|
+        params = [0,xi,outvec,cols,wg,wu,residual,0,0,rows,idbase,stride[gate],stride[up],0,used,index+start]
+        dispatches << [kernel,params,gx,n]
+      end
+    end
+    dn = ->(qx,outvec,kernel,gx) do
+      grids.each do |start,n|
+        params = [0,qx,outvec,rows,wd,0,0,0,0,cols,idbase,stride[down],0,1,used,index+start]
+        dispatches << [kernel,params,gx,n]
+      end
+    end
+    quantize = lambda do |src,dst|
+      blocks = jobs*rows/32
+      (0...blocks).step(32768) do |b|
+        n = [32768,blocks-b].min
+        dispatches << [0,[src+b*32,0,0,0,0,dst+b*10,0]+[0]*9,n,1]
+      end
+    end
+    # Reference: segment gate/up, prepare Q8, segment down.
+    groups_gu = rows/4/2
+    groups_dn = cols/8/2
+    gu.call(hidden,kernels.fetch(:ref_gu),groups_gu)
+    quantize.call(hidden,hq)
+    dn.call(hq,out,kernels.fetch(:ref_down),groups_dn)
+    stages = {ref_gu: (0...grids.size), ref_down: (grids.size + (jobs*rows/32+32767)/32768...dispatches.size)}
+    candidates.each do |c|
+      fused = false
+      down_rows = Integer(ENV.fetch('DOWN_ROWS',4))
+      first = dispatches.size
+      waves = Integer(ENV.fetch('WAVES',4))
+      gu.call(cand_hidden,kernels.fetch([c,:gu]),rows/(2*waves),0)
+      stages[[c,:gu]] = (first...dispatches.size)
+      quantize.call(cand_hidden,cand_hq) unless fused
+      first = dispatches.size
+      dn.call(hq,cand_out,kernels.fetch([c,:down]),cols/(2*waves*down_rows))
+      stages[[c,:down]] = (first...dispatches.size)
+    end
+    dispatches.each { |k,params,gx,gy| vk.record_grid(ctx,k,params.pack('L16'),gx,gy,1) }
+    vk.output(ctx,hidden*4,(total-hidden)*4)
+    vk.check(vk.finish(ctx))
+    times = Array.new(reps) do
+      vk.check(vk.run(ctx))
+      buf = "\0"*(8*dispatches.size)
+      raise 'missing timestamps' unless vk.last_times(ctx,buf,dispatches.size) == dispatches.size
+      buf.unpack('d*')
+    end
+    ms = ->(range) { median(times.map { |t| t[range].sum }) }
+    nonempty = order.size - grids.sum(&:last)
+    puts "layer #{layer}: gate/up #{gate.type}/#{up.type}, down #{down.type}, #{jobs} assignments, #{grids.sum(&:last)} segments (#{CHUNK}-token chunks)"
+    puts '  %-28s gate/up %7.3f ms  down %7.3f ms  (hidden Q8 pass %.3f ms)' % ['qwen4_segment_prompt',ms[stages[:ref_gu]],ms[stages[:ref_down]],ms[stages[:ref_gu].end...stages[:ref_down].begin]]
+    ref = [mem[hidden*4,jobs*rows*4],mem[hq*4,jobs*rows/32*40],mem[out*4,jobs*cols*4]]
+    candidates.each do |c|
+      got = [mem[cand_hidden*4,jobs*rows*4],mem[cand_hq*4,jobs*rows/32*40],mem[cand_out*4,jobs*cols*4]]
+      verdict = %w[hidden hidden-Q8 down].zip(ref,got).map do |label,a,b|
+        next "#{label} exact" if a == b
+        failed = true
+        x = a.unpack('e*'); y = b.unpack('e*')
+        if label == 'hidden-Q8'
+          diff = x.each_index.count { |i| a[i*4,4] != b[i*4,4] }
+          next "#{label} DIFF words=#{diff}"
+        end
+        diff = x.each_index.count { |i| a[i*4,4] != b[i*4,4] }
+        if ENV['DEBUG']
+          width = label == 'hidden' ? rows : cols
+          bad = x.each_index.select { |i| a[i*4,4] != b[i*4,4] }
+          puts "    by row%8: #{bad.map { |i| (i%width)%8 }.tally.sort.inspect}"
+          bj = bad.map { |i| i/width }.tally
+          puts "    jobs touched #{bj.size}/#{jobs}, rows per bad job #{bj.values.tally.sort.first(5).inspect}"
+          xs = x.each_with_index.to_h { |v,i| [v,i] }
+          perm = bad.first(2000).count { |i| xs.key?(y[i]) }
+          puts "    bad values found elsewhere in reference: #{perm}/2000"
+          puts "    first bad: #{bad.first(5).map { |i| [i/width,i%width,x[i],y[i]] }.inspect}"
+        end
+        nans = y.count(&:nan?)
+        pairs = x.zip(y).reject { |u,v| u.nan? || v.nan? }
+        num = pairs.sum { |u,v| (u-v)**2 }; den = pairs.sum { |u,_| u*u }
+        maxabs = pairs.map { |u,v| (u-v).abs }.max
+        label = "#{label} (#{nans} NaN)"
+        "#{label} DIFF n=#{diff} maxabs=#{'%.3g' % maxabs} relL2=#{'%.3g' % Math.sqrt(num/den)}"
+      end
+      puts '  %-28s gate/up %7.3f ms  down %7.3f ms  %s' % [c,ms[stages[[c,:gu]]],ms[stages[[c,:down]]],verdict.join(', ')]
+    end
+  end
+end
+abort 'MISMATCH' if failed

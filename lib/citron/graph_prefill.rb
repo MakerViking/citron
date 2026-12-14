@@ -191,6 +191,10 @@ module Citron
 
     def temporary_operands(_kernel, args) = args
 
+    # Lifetimes come from the generic op sequence. A subclass that later fuses
+    # a run of those ops into fewer dispatches widens them here.
+    def extend_fused_spans(_spans, _owner); end
+
     def pack_temporaries(spans, base)
       locations = {}
       stop = base
@@ -230,6 +234,7 @@ module Citron
           spans[combined] = [index,index+1] if @temporary.key?(combined)
         end
       end
+      extend_fused_spans(spans, owner)
       # Inputs are populated before replay and the caller reads the result afterwards.
       spans.fetch(@input)[0] = 0 if spans.key?(@input)
       spans.fetch(@output)[1] = @dispatches.size if spans.key?(@output)

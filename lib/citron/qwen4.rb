@@ -68,9 +68,8 @@ module Citron
       @select_scratch = []
       @row_units = []
       super(*args, batch: batch, **kwargs)
-      # Row units also define decode arithmetic shared with verification,
-      # so they apply even when the FFN stays split for diagnostics.
-      @dispatches = @split_ffn ? apply_row_units(@dispatches, 1) : short_operations(scalar: true)
+      # Placement already built the decode sequence when it packed temporaries.
+      @dispatches = @decode_dispatches || scalar_operations
       mark_independent_projections(@dispatches) { |op| [op[0],op[2]] }
       if ENV['CITRON_PROFILE_GATE_REPLAY']=='1'
         # The immediate replay overwrites the same gate output. Give it a
@@ -578,13 +577,50 @@ module Citron
     # groups is x or [x, z], y defaults to one workgroup row per token row,
     # and kernel 0 entries stay generic ops. `stride` gives an operand's
     # per-row stride (zero for one row). Prefill keeps the generic ops.
-    RowUnit = Struct.new(:first, :last, :emit, :state, :tails)
+    RowUnit = Struct.new(:first, :last, :emit, :state, :tails, :operands)
 
     # tails: also used by short prefill tails of up to eight tokens.
     def row_unit(first, last, tails: false, &emit)
-      unit = RowUnit.new(first, last, emit, {}, tails)
+      unit = RowUnit.new(first, last, emit, {}, tails, [])
       @row_units << unit
       unit
+    end
+
+    # Row units also define decode arithmetic shared with verification,
+    # so they apply even when the FFN stays split for diagnostics.
+    def scalar_operations = @split_ffn ? apply_row_units(@dispatches, 1) : short_operations(scalar: true)
+
+    # Temporaries are packed by their lifetimes in the generic op sequence,
+    # but a row unit runs first..last as fewer dispatches without barriers
+    # in between. qwen4_mix_q8, for one, writes the next projection's Q8
+    # input while other workgroups still read the normalized streams, and
+    # the generic lifetimes let those two share memory. Build the decode
+    # sequence before placement and keep every temporary that a unit's
+    # dispatches touch (decode, verification rows or prefill tails) live
+    # across the whole unit.
+    def extend_fused_spans(spans, owner)
+      return if @row_units.empty?
+      @decode_dispatches = scalar_operations
+      index = @dispatches.each_with_index.to_h { |op,i| [op.object_id,i] }
+      @row_units.each do |unit|
+        first, last = index[unit.first.object_id], index[unit.last.object_id]
+        next unless first && last
+        unit.operands.each do |word|
+          next unless (addr = owner.call(word))
+          span = spans[addr] ||= [first,last]
+          span[0] = [span[0],first].min
+          span[1] = [span[1],last].max
+        end
+      end
+    end
+
+    # The decode sequence was built with unplaced addresses. Its generic ops
+    # are shared with @dispatches and already relocated.
+    def place_temporaries
+      super
+      return unless @decode_dispatches
+      generic = @dispatches.to_h { |op| [op.object_id,true] }
+      @decode_dispatches.each { |op| op[2].map!(&@resolve) unless generic[op.object_id] }
     end
 
     def apply_row_units(ops, rows, tails: false)
@@ -605,6 +641,8 @@ module Citron
         j += 1 until j == ops.size || ops[j].equal?(unit.last)
         raise 'row unit ops were rewritten' if j == ops.size
         unit.emit.call(stride, rows).each do |kernel,groups,params,y|
+          # Before placement, record the unit's operands for its lifetimes.
+          unit.operands |= params unless @resolve
           params = params.map { |word| resolve.call(word) }.fill(0,params.size...16)
           if rows > 1 && kernel >= KERNELS.size
             # Verification rows: y rows of workgroups (default one per row).

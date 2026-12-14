@@ -469,10 +469,22 @@ void qwen4_op() {
         put(p.d+idx,v+sigmoid(readf(p.g))*readf(p.c+idx));
     } else if(p.op==27) {
         float s=0;
-        for(uint c=lane;c<p.e;c+=64) s+=readf(p.a+row*p.e+c)*readf(p.b+row*p.e+c);
+        for(uint c0=lane;c0<p.e;c0+=64*UNROLL) {
+            float a[UNROLL], b[UNROLL];
+            [[unroll]] for(uint k=0;k<UNROLL;k++) {
+                uint c=c0+64*k;
+                a[k]=c<p.e ? readf(p.a+row*p.e+c) : 0.0;
+                b[k]=c<p.e ? readf(p.b+row*p.e+c) : 0.0;
+            }
+            [[unroll]] for(uint k=0;k<UNROLL;k++) if(c0+64*k<p.e) s+=a[k]*b[k];
+        }
         s=sum64(s)*inversesqrt(float(p.e));
         float gate=sigmoid(sign(s)*sqrt(max(abs(s),1e-6)));
-        for(uint c=lane;c<p.e;c+=64) put(p.d+row*p.e+c,gate*readf(p.c+c));
+        for(uint c0=lane;c0<p.e;c0+=64*UNROLL) {
+            float v[UNROLL];
+            [[unroll]] for(uint k=0;k<UNROLL;k++) v[k]=c0+64*k<p.e ? readf(p.c+c0+64*k) : 0.0;
+            [[unroll]] for(uint k=0;k<UNROLL;k++) if(c0+64*k<p.e) put(p.d+row*p.e+c0+64*k,gate*v[k]);
+        }
     } else if(p.op==28 && idx<p.g) {
         uint hist=p.e+idx*9;
         vec2 w0=unpackHalf2x16(w[p.d+2*idx]), w1=unpackHalf2x16(w[p.d+2*idx+1]);

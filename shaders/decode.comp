@@ -1,4 +1,5 @@
 #version 450
+#extension GL_EXT_control_flow_attributes : require
 #ifdef QWEN4
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_shuffle_relative : require
@@ -48,12 +49,27 @@ void put(uint at, float x) { w[at] = floatBitsToUint(x); }
 float sigmoid(float x) { return 1.0 / (1.0 + exp(-x)); }
 float silu(float x) { return x * sigmoid(x); }
 #include "wave_sum64.glsl"
+// Strided loops issue UNROLL loads before consuming them in their original
+// order. A loop with one load per step otherwise waits for each in turn.
+const uint UNROLL=8;
 void norm() {
     uint base = p.a + row*p.d;
     float ss = 0;
-    for (uint t=lane; t<p.d; t+=64) { float x=readf(base+t); ss += x*x; }
+    for (uint t0=lane; t0<p.d; t0+=64*UNROLL) {
+        float x[UNROLL];
+        [[unroll]] for (uint k=0; k<UNROLL; k++) x[k] = t0+64*k<p.d ? readf(base+t0+64*k) : 0.0;
+        [[unroll]] for (uint k=0; k<UNROLL; k++) if (t0+64*k<p.d) ss += x[k]*x[k];
+    }
     float inv = inversesqrt(sum64(ss) / float(p.d) + uintBitsToFloat(p.e));
-    for (uint t=lane; t<p.d; t+=64) put(p.c+row*p.d+t, readf(base+t)*inv*readf(p.b+row*p.f+t));
+    for (uint t0=lane; t0<p.d; t0+=64*UNROLL) {
+        float x[UNROLL], g[UNROLL];
+        [[unroll]] for (uint k=0; k<UNROLL; k++) {
+            uint t=t0+64*k;
+            x[k] = t<p.d ? readf(base+t) : 0.0;
+            g[k] = t<p.d ? readf(p.b+row*p.f+t) : 0.0;
+        }
+        [[unroll]] for (uint k=0; k<UNROLL; k++) if (t0+64*k<p.d) put(p.c+row*p.d+t0+64*k, x[k]*inv*g[k]);
+    }
 }
 void convolution() {
     if (idx >= p.e) return;
@@ -145,18 +161,36 @@ void delta_prepare() {
 // Apply text RoPE to the rotary prefix after per-head RMS normalization.
 void rope_norm() {
     uint dim=p.e, base=p.a+row*p.d, pos=w[p.g], rot=p.f;
+    const uint R=4;
     float ss=0;
-    for(uint t=lane;t<dim;t+=64) { float x=readf(base+t); ss+=x*x; }
+    for(uint t0=lane;t0<dim;t0+=64*R) {
+        float x[R];
+        [[unroll]] for(uint k=0;k<R;k++) x[k]=t0+64*k<dim ? readf(base+t0+64*k) : 0.0;
+        [[unroll]] for(uint k=0;k<R;k++) if(t0+64*k<dim) ss+=x[k]*x[k];
+    }
     float inv=inversesqrt(sum64(ss)/float(dim)+uintBitsToFloat(p.h));
-    for(uint t=lane;t<dim;t+=64) {
-        float x=readf(base+t)*readf(p.b+t)*inv;
-        if(t<rot) {
-            uint pair=t%(rot/2), other= t<rot/2 ? t+rot/2 : t-rot/2;
-            float theta=float(pos)*pow(uintBitsToFloat(p.i),-2.0*float(pair)/float(rot));
-            float y=readf(base+other)*readf(p.b+other)*inv;
-            x=x*cos(theta)+(t<rot/2 ? -y : y)*sin(theta);
+    for(uint t0=lane;t0<dim;t0+=64*R) {
+        float a[R], g[R], b[R], h[R];
+        [[unroll]] for(uint k=0;k<R;k++) {
+            uint t=t0+64*k, other=t<rot/2 ? t+rot/2 : t-rot/2;
+            bool live=t<dim, rotary=live && t<rot;
+            a[k]=live ? readf(base+t) : 0.0;
+            g[k]=live ? readf(p.b+t) : 0.0;
+            b[k]=rotary ? readf(base+other) : 0.0;
+            h[k]=rotary ? readf(p.b+other) : 0.0;
         }
-        put(p.c+row*dim+t,x);
+        [[unroll]] for(uint k=0;k<R;k++) {
+            uint t=t0+64*k;
+            if(t>=dim) break;
+            float x=a[k]*g[k]*inv;
+            if(t<rot) {
+                uint pair=t%(rot/2);
+                float theta=float(pos)*pow(uintBitsToFloat(p.i),-2.0*float(pair)/float(rot));
+                float y=b[k]*h[k]*inv;
+                x=x*cos(theta)+(t<rot/2 ? -y : y)*sin(theta);
+            }
+            put(p.c+row*dim+t,x);
+        }
     }
 }
 // Each cache block stores a half scale in one word followed by 32 signed bytes.
@@ -261,11 +295,21 @@ void attention_long() {
     mx=scratch[0];
     barrier();
     float acc=0, denom=0;
-    for(uint i=part;i<count;i+=4) {
-        uint at=base+i*stride;
-        float factor=exp(readf(at+dim)-mx);
-        acc+=factor*readf(at+channel);
-        denom+=factor*readf(at+dim+1);
+    for(uint i0=part;i0<count;i0+=4*UNROLL) {
+        float m[UNROLL], v[UNROLL], d[UNROLL];
+        [[unroll]] for(uint k=0;k<UNROLL;k++) {
+            uint at=base+(i0+4*k)*stride;
+            bool live=i0+4*k<count;
+            m[k]=live ? readf(at+dim) : 0.0;
+            v[k]=live ? readf(at+channel) : 0.0;
+            d[k]=live ? readf(at+dim+1) : 0.0;
+        }
+        [[unroll]] for(uint k=0;k<UNROLL;k++) {
+            if(i0+4*k>=count) break;
+            float factor=exp(m[k]-mx);
+            acc+=factor*v[k];
+            denom+=factor*d[k];
+        }
     }
     scratch[lane]=acc;
     if(lane%16==0) denominators[part]=denom;
@@ -317,12 +361,22 @@ void route() {
 void argmax() {
     float best=-1.0/0.0;
     uint best_id=0xffffffff;
-    for(uint j=lane;j<p.e;j+=64) {
-        uint idx=row*p.e+j;
-        if(idx>=p.d) break;
-        float val=readf(p.a+idx);
-        uint id=p.f==0 ? idx : w[p.f+idx];
-        if(val>best || (val==best && id<best_id)) { best=val; best_id=id; }
+    for(uint j0=lane;j0<p.e;j0+=64*UNROLL) {
+        float vals[UNROLL];
+        uint ids[UNROLL];
+        [[unroll]] for(uint k=0;k<UNROLL;k++) {
+            uint j=j0+64*k, idx=row*p.e+j;
+            bool live=j<p.e && idx<p.d;
+            vals[k]=live ? readf(p.a+idx) : 0.0;
+            ids[k]=live ? (p.f==0 ? idx : w[p.f+idx]) : 0;
+        }
+        bool done=false;
+        [[unroll]] for(uint k=0;k<UNROLL;k++) {
+            uint j=j0+64*k, idx=row*p.e+j;
+            if(j>=p.e || idx>=p.d) { done=idx>=p.d; break; }
+            if(vals[k]>best || (vals[k]==best && ids[k]<best_id)) { best=vals[k]; best_id=ids[k]; }
+        }
+        if(done) break;
     }
     candidates[lane]=best; expert_ids[lane]=best_id;
     barrier();

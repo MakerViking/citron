@@ -4,9 +4,25 @@ require_relative '../lib/citron/qwen4'
 require 'optparse'
 
 width = 32
+reference = 1
+dump = nil
+repeat = 1
+probes = [64,130,2047,2053,4101]
+first_batched = {}
+layers = 0...4
+limit = 0.01
 parser = OptionParser.new do |opts|
-  opts.banner = "Usage: #{$0} [--prefill-batch N] MODEL.gguf"
+  opts.banner = "Usage: #{$0} [--prefill-batch N] [--layers FIRST..LAST] [--limit L] MODEL.gguf"
   opts.on('--prefill-batch N', Integer, 'Prompt batch width (default 32)') { |n| width = n }
+  opts.on('--layers RANGE', 'Inclusive layer range (default 0..3)') do |r|
+    first, last = r.split('..').map { |v| Integer(v) }
+    layers = first..last
+  end
+  opts.on('--limit L', Float, 'Maximum relative L2 (default 0.01)') { |v| limit = v }
+  opts.on('--reference N', Integer, 'Reference batch width (default 1)') { |n| reference = n }
+  opts.on('--repeat N', Integer, 'Run the batched graph N times and require identical results') { |n| repeat = n }
+  opts.on('--probes LIST', Array, 'Decode positions to compare (default 64,130,2047,2053,4101)') { |l| probes = l.map { |v| Integer(v) }.sort }
+  opts.on('--dump DIR', 'Write each probe output as DIR/<run>-<position>.f32') { |d| dump = d }
 end
 parser.parse!
 abort parser.to_s unless ARGV.size == 1
@@ -19,14 +35,14 @@ begin
 ensure
   reader.close
 end
-probes = [64,130,2047,2053,4101]
 size = vectors.first.bytesize
 sample = ->(i) { i >= 73 ? 73+i%73 : i%73 }
 expected = {}
-[1, width].each do |batch|
-  graph = Citron::Qwen4.new(model, 0...4, probes.last+1, batch: batch)
+failed = false
+[reference, *[width]*repeat].each_with_index do |batch,run|
+  graph = Citron::Qwen4.new(model, layers, probes.last+1, batch: batch)
   graph.run(resident: true) do |ctx, arena, device|
-    puts device if batch == 1
+    puts device if run.zero?
     chain = [ctx]
     pos = 0
     probes.each do |probe|
@@ -37,25 +53,28 @@ expected = {}
         positions = ids.pack('L*')
         arena[graph.input*4,data.bytesize] = data
         rows = ids.map { |i| ple[sample.call(i)] }.join
-        arena[graph.ple_input*4,rows.bytesize] = rows
+        arena[graph.ple_input*4,rows.bytesize] = rows if graph.ple_input
         arena[graph.position*4,positions.bytesize] = positions
         Citron::Compute.check(Citron::Compute.run_chain(chain, 1, step > 1 ? 1 : 0))
         pos += step
       end
       arena[graph.position*4,4] = [pos].pack('L')
       arena[graph.input*4,size] = vectors[sample.call(pos)]
-      arena[graph.ple_input*4,ple.first.bytesize] = ple[sample.call(pos)]
+      arena[graph.ple_input*4,ple.first.bytesize] = ple[sample.call(pos)] if graph.ple_input
       Citron::Compute.check(Citron::Compute.run_chain(chain, 1, 0))
+      File.binwrite(File.join(dump,"#{run}-#{pos}.f32"),arena[graph.output*4,size]) if dump
       values = arena[graph.output*4,size].unpack('e*')
-      if batch == 1
+      if run.zero?
         expected[pos] = values
       else
         ref = expected.fetch(pos)
         err = Math.sqrt(values.zip(ref).sum { |a,b| (a-b)**2 } / ref.sum { |x| x*x })
-        puts "position %d relative L2 %.6g" % [pos,err]
-        abort 'prefill changed the subsequent decode state' unless err < 0.01
+        same = (first_batched[pos] ||= values) == values
+        puts "run %d position %d relative L2 %.6g%s%s" % [run,pos,err,err < limit ? '' : ' FAIL',same ? '' : ' NONDETERMINISTIC']
+        failed = true unless err < limit && same
       end
       pos += 1
     end
   end
 end
+abort 'prefill changed the subsequent decode state' if failed

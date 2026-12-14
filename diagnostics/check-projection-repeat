@@ -1,0 +1,82 @@
+#!/usr/bin/env ruby
+# Replay qwen4_projection_prompt on one real weight matrix many times and
+# require bit-identical outputs, then compare against a float64 replay of the
+# same Q8 inputs. Default: the hyperconnection down/inject projection (Q8_0,
+# 8192 x 260), the only qwen4_projection_prompt dispatch at batch 64.
+require_relative '../lib/citron/qwen4'
+
+abort "usage: #{$0} MODEL.gguf [TENSOR] [TOKENS] [REPEATS] [SHADER]" unless ARGV.size.between?(1,5)
+model = Citron::GGUF.new(ARGV[0])
+name = ARGV[1] || 'blk.32.hc_attn_down_inject.weight'
+tokens = Integer(ARGV[2] || 64)
+repeats = Integer(ARGV[3] || 200)
+shader = ARGV[4] || 'qwen4_projection_prompt'
+tile = shader == 'qwen4_projection32_prompt' ? 32 : 16
+t = model.tensors.fetch(name)
+cols, rows = t.dims
+weights = Citron::Weights
+vk = Citron::Compute
+build = File.expand_path('../build', __dir__)
+rng = Random.new(3)
+blocks = cols/32
+step = 4
+groups = (rows+step-1)/step
+weight_words = (weights.row_size(t)*(rows+64))/4
+qx = weight_words
+out = qx + tokens*blocks*10
+copies = out + tokens*rows
+tables = File.binread(File.join(build,'iq-tables.bin'))
+table_offset = copies + tokens*rows
+vk.open((table_offset+tables.bytesize/4)*4, File.join(build,'prepare.spv')) do |ctx,arena|
+  puts vk.device_name(ctx)
+  code = File.binread(File.join(build,"#{shader}.spv"))
+  format = Citron::Qwen4::TILES.fetch(t.type).first
+  vk.check(vk.add_variant(ctx,code,code.bytesize,2,[format,0].pack('L2')))
+  raw = File.open(model.path,'rb') { |io| io.pread(rows*weights.row_size(t),t.offset) }
+  type = Citron::GGUF::TYPES.index(t.type)
+  abort 'invalid weight tile' unless weights.compact_tiles(type,raw,arena,cols,rows).zero?
+  arena[table_offset*4,tables.bytesize] = tables
+  inputs = Array.new(tokens*blocks) do
+    codes = rng.bytes(32)
+    [rng.rand*0.02].pack('e') + codes + [codes.unpack('c*').sum].pack('l')
+  end.join
+  arena[qx*4,inputs.bytesize] = inputs
+  params = [0,qx,out,cols,0,0,0,0,table_offset,rows]+[0]*6
+  vk.record_grid(ctx,1,params.pack('L16'),(groups+1)/2,tokens/tile,1)
+  vk.check(vk.finish(ctx))
+  sentinel = [0x7fc00001].pack('L')*(tokens*rows)
+  first = nil
+  differing = 0
+  repeats.times do |i|
+    arena[out*4,sentinel.bytesize] = sentinel
+    vk.check(vk.run(ctx))
+    result = arena[out*4,sentinel.bytesize]
+    first ||= result
+    next if result == first
+    differing += 1
+    a, b = first.unpack('e*'), result.unpack('e*')
+    bad = a.each_index.select { |j| [a[j]].pack('e') != [b[j]].pack('e') }
+    puts "repeat #{i}: #{bad.size} outputs differ, e.g. token #{bad.first/rows} row #{bad.first%rows}: #{a[bad.first]} vs #{b[bad.first]}" if differing <= 5
+  end
+  # Float64 replay of a few rows for all tokens.
+  decode = weights.decoder(t)
+  floats = "\0"*(cols*4)
+  values = first.unpack('e*')
+  worst = 0.0
+  [0,1,127,255,256,259].select { |r| r < rows }.each do |r|
+    decode.call(raw.byteslice(r*weights.row_size(t),weights.row_size(t)),floats,cols)
+    wrow = floats.unpack('e*')
+    tokens.times do |tk|
+      expected = (0...blocks).sum do |k|
+        rec = inputs.byteslice((tk*blocks+k)*40,40)
+        scale = rec.unpack1('e')
+        codes = rec.byteslice(4,32).unpack('c*')
+        scale*(0...32).sum { |c| wrow[32*k+c]*codes[c] }
+      end
+      worst = [worst,(values[tk*rows+r]-expected).abs/[expected.abs,1e-3].max].max
+    end
+  end
+  nans = values.count { |v| !v.finite? }
+  puts "#{shader} #{name} (#{t.type} #{cols}x#{rows}), #{tokens} tokens: #{differing} of #{repeats-1} replays differed, #{nans} unwritten outputs, worst sampled rel error vs float64 %.3g" % worst
+  abort 'FAIL' if differing.positive? || nans.positive? || worst > 1e-3
+end

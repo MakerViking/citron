@@ -3,6 +3,9 @@ require_relative '../lib/citron/compute'
 
 # Independent cutoff, tie, boundary and partial-pool checks for Qwen4's GPU selector.
 vk = Citron::Compute
+# Matrix-core (cooperative matrix) sub-checks only run on RDNA3. Without them
+# the packed-dot/FP32 fallbacks are compared against CPU replays instead.
+matrix = vk.matrix?
 keep = 512
 rng = Random.new(17)
 scores = Array.new(13301) { rng.rand(1500).to_f }
@@ -15,7 +18,6 @@ prompt_sel = ranked+1+2*tiles256
 prompt_last = prompt_sel+keep+1
 vk.open((prompt_last+1)*4, File.expand_path('../build/decode_qwen4.spv', __dir__)) do |ctx,arena|
   name = vk.device_name(ctx).to_s
-  abort "expected RX 7900 XTX, found #{name}" unless name.include?('7900 XTX')
   puts name
   code = File.binread(File.expand_path('../build/qwen4_cutoff.spv', __dir__))
   vk.check(vk.add_kernel(ctx, code, code.bytesize))
@@ -193,11 +195,44 @@ vk.open((short+count*pools)*4, File.expand_path('../build/decode_qwen4.spv', __d
   end
   vk.check(vk.finish(ctx))
   vk.check(vk.run(ctx))
-  [tiled,short].each do |dest|
-    abort 'tiled pool scores differ from scalar replay' unless arena[dest*4,sentinel.bytesize] == arena[scalar*4,sentinel.bytesize]
+  reference_scores = arena[scalar*4,sentinel.bytesize].unpack('e*')
+  # Float64 replay of a sample of causal entries, to tell rounding from errors.
+  halfs = ->(bits) do
+    exp, frac = (bits>>10)&31, bits&1023
+    (bits[15].zero? ? 1.0 : -1.0)*(exp.zero? ? frac*2.0**-24 : (1+frac/1024.0)*2.0**(exp-15))
+  end
+  queries = arena[query*4,count*512*4].unpack('e*')
+  sample_rng = Random.new(5)
+  samples = Array.new(3000) do
+    t = sample_rng.rand(count)
+    [t, sample_rng.rand((positions[t]+1)/4)]
+  end
+  exact = samples.map do |t,block|
+    key = arena[(keys+block*64)*4,256].unpack('S<*').map(&halfs)
+    (0...4).sum { |h| [(0...128).sum { |c| key[c]*queries[t*512+h*128+c] },0.0].max }
+  end
+  scale = exact.map(&:abs).max
+  {'op 30 (decode)' => scalar, 'qwen4_scores_prompt' => tiled, 'qwen4_scores_short' => short}.each do |name,dest|
+    got = arena[dest*4,sentinel.bytesize].unpack('e*')
+    worst = samples.each_with_index.map { |(t,block),i| (got[t*pools+block]-exact[i]).abs }.max
+    puts "#{name}: max |error| vs float64 %.3g (%.3g of the largest score) over #{samples.size} sampled pools" % [worst,worst/scale]
+  end
+  {'qwen4_scores_prompt' => tiled, 'qwen4_scores_short' => short}.each do |name,dest|
+    actual = arena[dest*4,sentinel.bytesize].unpack('e*')
+    next if actual.pack('e*') == reference_scores.pack('e*')
+    tails = actual.each_index.count { |i| [actual[i],reference_scores[i]].map { |x| [x].pack('e') }.uniq.size > 1 && [actual[i],reference_scores[i]].any? { |x| [x].pack('e') == [0xdeadbeef].pack('L') } }
+    bad = actual.each_index.select { |i| [actual[i]].pack('e') != [reference_scores[i]].pack('e') }
+    rel = bad.map { |i| (actual[i]-reference_scores[i]).abs/[reference_scores[i].abs,1e-30].max }.max
+    ulps = bad.map { |i| ([actual[i]].pack('e').unpack1('l<')-[reference_scores[i]].pack('e').unpack1('l<')).abs }.max
+    message = "#{name}: #{bad.size} of #{actual.size} pool scores differ from scalar replay (max rel %.3g, max %d ulp, %d causal-tail violations)" % [rel,ulps,tails]
+    # Bit-exact on RDNA3. Elsewhere the compiler may contract the FP32 dot
+    # products differently; a few-ulp difference can still flip a pool at
+    # the top-k cutoff, so report it, but fail only on real errors.
+    abort message if matrix || tails.positive? || rel > 0.01
+    puts "WARNING #{message}"
   end
 end
-puts 'tiled pool scores and causal tails matched scalar replay'
+puts 'tiled pool scores and causal tails matched scalar replay (see warnings for inexact scores)'
 
 # Compare the sparse matrix path against the FP32 split-softmax shaders on
 # the same Q8 cache, with shuffled pools and partial tiles and partitions.
@@ -217,7 +252,9 @@ partials = take.call(tokens*matrix_stride)
 out, gated, reference = 3.times.map { take.call(tokens*heads*256) }
 shader = ->(name) { File.expand_path("../build/#{name}.spv",__dir__) }
 vk.open(words*4,shader.call('qwen4_sparse_qk')) do |ctx,arena|
-  %w[qwen4_sparse_value qwen4_sparse_end qwen4_sparse_matrix qwen4_sparse_matrix_end qwen4_sparse_gated].each do |name|
+  sparse_kernels = %w[qwen4_sparse_value qwen4_sparse_end]
+  sparse_kernels += %w[qwen4_sparse_matrix qwen4_sparse_matrix_end qwen4_sparse_gated] if matrix
+  sparse_kernels.each do |name|
     code = File.binread(shader.call(name))
     status = %w[qwen4_sparse_matrix qwen4_sparse_gated].include?(name) ? vk.add_matrix_kernel(ctx,code,code.size,0) : vk.add_kernel(ctx,code,code.size)
     vk.check(status)
@@ -244,12 +281,61 @@ vk.open(words*4,shader.call('qwen4_sparse_qk')) do |ctx,arena|
   args[1]=v
   grid.call(1,args,4,tokens,heads/4)
   grid.call(2,[scratch+heads*tiles*18,gate,reference,stride,0,heads],heads,tokens,1)
-  grid.call(3,[q,k,v,partials,last,selected,splits,heads,kvheads,513,matrix_stride,0],splits,tokens,kvheads)
-  grid.call(4,[partials,gate,out,last,matrix_stride,0,heads,splits],heads,tokens,1)
-  grid.call(5,[q,k,v,gated,last,selected,gate,heads,kvheads,513],1,tokens,kvheads)
+  if matrix
+    grid.call(3,[q,k,v,partials,last,selected,splits,heads,kvheads,513,matrix_stride,0],splits,tokens,kvheads)
+    grid.call(4,[partials,gate,out,last,matrix_stride,0,heads,splits],heads,tokens,1)
+    grid.call(5,[q,k,v,gated,last,selected,gate,heads,kvheads,513],1,tokens,kvheads)
+  end
   vk.check(vk.finish(ctx))
   vk.check(vk.run(ctx))
   expected = arena[reference*4,tokens*heads*1024].unpack('e*')
+  # Without matrix cores the FP32 split-softmax shaders are the production
+  # prompt path, so check them against a float64 CPU replay instead.
+  unless matrix
+    halfs = ->(bits) do
+      exp, frac = (bits>>10)&31, bits&1023
+      (bits[15].zero? ? 1.0 : -1.0)*(exp.zero? ? frac*2.0**-24 : (1+frac/1024.0)*2.0**(exp-15))
+    end
+    # Decode both Q8 caches once: [position*kvheads+head] => 256 floats.
+    keys, values = [k,v].map do |addr|
+      raw = arena[addr*4,2052*kvheads*68*4]
+      (2052*kvheads).times.map do |row|
+        codes = raw.byteslice(row*272,256).unpack('c*')
+        scales = raw.byteslice(row*272+256,16).unpack('S<*').map(&halfs)
+        codes.each_with_index.map { |c,ch| scales[ch/32]*c }
+      end
+    end
+    qs = arena[q*4,tokens*heads*256*4].unpack('e*')
+    gates = arena[gate*4,tokens*heads*512*4].unpack('e*')
+    worst = 0.0
+    tokens.times do |t|
+      picks = arena[(selected+t*513)*4,513*4].unpack('L*')
+      positions = (0..lengths[t]-1).map { |pos| picks[pos/4]*4+pos%4 }
+      heads.times do |h|
+        kv = h/(heads/kvheads)
+        query = qs[(t*heads+h)*256,256]
+        scores = positions.map { |i| keys[i*kvheads+kv].each_with_index.sum { |x,c| x*query[c] }/16.0 }
+        peak = scores.max
+        weights = scores.map { |x| Math.exp(x-peak) }
+        total = weights.sum
+        g = gates[(t*heads+h)*512+256,256]
+        mixed = Array.new(256,0.0)
+        positions.each_with_index do |i,j|
+          row, wj = values[i*kvheads+kv], weights[j]
+          256.times { |c| mixed[c] += wj*row[c] }
+        end
+        256.times do |c|
+          value = mixed[c]/total
+          want = value/(1+Math.exp(-g[c]))
+          got = expected[(t*heads+h)*256+c]
+          worst = [worst,(got-want).abs].max
+        end
+      end
+    end
+    abort "FP32 sparse attention max error #{worst}" unless worst < 0.002
+    puts "FP32 sparse attention matched a float64 CPU replay within %.6g at nine selection lengths" % worst
+    next
+  end
   {split: out, gated: gated}.each do |name,addr|
     actual = arena[addr*4,tokens*heads*1024].unpack('e*')
     errors = actual.zip(expected).map { |a,b| (a-b).abs }
@@ -269,6 +355,7 @@ keys = query+tokens*512
 pos = keys+stride*64
 out = pos+tokens
 reference = out+tokens*stride
+if matrix
 vk.open((reference+tokens*stride)*4,shader.call('qwen4_scores_prompt')) do |ctx,arena|
   code = File.binread(shader.call('qwen4_scores_matrix'))
   vk.check(vk.add_matrix_kernel(ctx,code,code.size,0))
@@ -300,6 +387,9 @@ vk.open((reference+tokens*stride)*4,shader.call('qwen4_scores_prompt')) do |ctx,
   end
   puts "pooled indexer matrix scores matched FP32 within %.6g across the selection boundary" % worst
 end
+else
+  puts 'no matrix cores: skipped the pooled indexer matrix comparison (qwen4_scores_prompt is checked against scalar replay above)'
+end
 
 # Each wave owns two value channels and all 128 state elements per channel.
 # Compare the complete state and prompt output, including a padded tail.
@@ -330,12 +420,46 @@ vk.open(words*4,shader.call('qwen4_delta_prompt')) do |ctx,arena|
   end
   vk.check(vk.finish(ctx))
   vk.check(vk.run(ctx))
-  [[states,initial.bytesize],[outputs,empty.bytesize]].each do |(a,b),n|
-    abort 'single-wave recurrent state or output differs' unless arena[a*4,n]==arena[b*4,n]
+  identical = [[states,initial.bytesize],[outputs,empty.bytesize]].all? { |(a,b),n| arena[a*4,n]==arena[b*4,n] }
+  unless identical
+    # Bit-exact on RDNA3. Measure both kernels against a float64 replay of
+    # the recurrence to tell rounding differences from a broken kernel.
+    xs = arena[input*4,batch*(2*kh+vh)*512].unpack('e*')
+    cs = arena[coeff*4,batch*vh*16].unpack('e*')
+    st = initial.unpack('e*')
+    want = Array.new(tokens*vh*128)
+    (vh*128).times do |row|
+      head = row/128
+      s = st[row*128,128]
+      tokens.times do |t|
+        base = t*128*(2*kh+vh)
+        q = xs[base+(head%kh)*128,128]
+        k = xs[base+(head%kh)*128+128*kh,128]
+        v = xs[base+256*kh+row]
+        qs, ks, decay, beta = cs[4*(t*vh+head),4]
+        s.map! { |e| e*decay }
+        err = (v-(0...128).sum { |i| s[i]*k[i]*ks })*beta
+        128.times { |i| s[i] += err*k[i]*ks }
+        want[t*vh*128+row] = (0...128).sum { |i| s[i]*q[i]*qs }
+      end
+    end
+    scale = want.map(&:abs).max
+    names = %w[qwen4_delta_prompt qwen4_delta_wave]
+    errors = outputs.map do |out|
+      got = arena[out*4,tokens*vh*128*4].unpack('e*')
+      got.each_index.map { |i| (got[i]-want[i]).abs }.max/scale
+    end
+    a, b = outputs.map { |out| arena[out*4,tokens*vh*128*4].unpack('e*') }
+    between = a.each_index.map { |i| (a[i]-b[i]).abs }.max/scale
+    differing = a.each_index.count { |i| [a[i]].pack('e') != [b[i]].pack('e') }
+    message = "#{names.join(' and ')} outputs differ in #{differing} of #{a.size} values (max %.3g of the largest output); vs float64: %s" %
+      [between, names.zip(errors).map { |n,e| "#{n} %.3g" % e }.join(', ')]
+    abort message if matrix || errors.max > 1e-3
+    puts "WARNING #{message}"
   end
   tail = (batch-tokens)*vh*128*4
   abort 'recurrent kernel wrote padding' unless arena[outputs.last*4+empty.bytesize-tail,tail]==empty.byteslice(-tail,tail)
-  puts "single-wave recurrence matched the 64-lane state and all #{tokens} valid rows bit for bit"
+  puts "single-wave recurrence #{identical ? "matched the 64-lane state and all #{tokens} valid rows bit for bit" : 'checked against float64 (not bit-exact, see warning)'}"
 end
 
 # Compare against the three production stages, including scale and sum words.

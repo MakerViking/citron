@@ -1,0 +1,73 @@
+#!/usr/bin/env python3
+"""Summarize two float32 logit dumps (one vocabulary row per position).
+
+usage: logit-stats VOCAB EXPECTED.f32 ACTUAL.f32 [TOKENS.bin FIRST_POSITION] [--rows]
+
+Reports relative L2, top-1 agreement, top-20 overlap, KL(expected||actual) and
+the top-1/top-2 margin. With the prompt token file and the absolute position of
+the first row, it also reports each engine's negative log-likelihood of the
+real next prompt token (lower is better), which tells which side is closer to
+the model when they disagree.
+"""
+import sys
+import numpy as np
+
+args = [a for a in sys.argv[1:] if not a.startswith('--')]
+rows_flag = '--rows' in sys.argv
+if len(args) not in (3, 5):
+    sys.exit(__doc__)
+vocab = int(args[0])
+a = np.fromfile(args[1], dtype='<f4')
+b = np.fromfile(args[2], dtype='<f4')
+n = min(a.size, b.size) // vocab
+if a.size != b.size:
+    print(f'warning: sizes differ, comparing the first {n} rows', file=sys.stderr)
+a = a[:n * vocab].reshape(n, vocab).astype(np.float64)
+b = b[:n * vocab].reshape(n, vocab).astype(np.float64)
+if not (np.isfinite(a).all() and np.isfinite(b).all()):
+    sys.exit('nonfinite logits')
+targets = None
+if len(args) == 5:
+    ids = np.fromfile(args[3], dtype='<i4')
+    first = int(args[4])
+    nxt = first + 1 + np.arange(n)
+    valid = nxt < ids.size
+    targets = np.where(valid, ids[np.minimum(nxt, ids.size - 1)], -1)
+
+
+def logsoftmax(x):
+    m = x.max(axis=1, keepdims=True)
+    return x - m - np.log(np.exp(x - m).sum(axis=1, keepdims=True))
+
+
+la, lb = logsoftmax(a), logsoftmax(b)
+rel = np.sqrt(((a - b) ** 2).sum(1) / (a ** 2).sum(1))
+kl = (np.exp(la) * (la - lb)).sum(1)
+ta, tb = a.argmax(1), b.argmax(1)
+top20a = np.argsort(-a, axis=1)[:, :20]
+top20b = np.argsort(-b, axis=1)[:, :20]
+overlap = np.array([len(set(x) & set(y)) for x, y in zip(top20a, top20b)])
+sa = np.sort(a, axis=1)
+margin = sa[:, -1] - sa[:, -2]
+if rows_flag:
+    for i in range(n):
+        line = f'row {i} relL2 {rel[i]:.5f} KL {kl[i]:.5f} top1 {ta[i]} {tb[i]} overlap {overlap[i]} margin(expected) {margin[i]:.4f}'
+        if targets is not None and targets[i] >= 0:
+            line += f' nll {-la[i, targets[i]]:.4f} {-lb[i, targets[i]]:.4f}'
+        print(line)
+q = lambda x: ' '.join(f'{p}%={np.percentile(x, p):.4g}' for p in (0, 50, 90, 100))
+print(f'rows {n}')
+print(f'relative L2: mean {rel.mean():.4g} {q(rel)}')
+print(f'KL(expected||actual): mean {kl.mean():.4g} {q(kl)}')
+print(f'top-1 agreement {(ta == tb).sum()}/{n} = {(ta == tb).mean() * 100:.2f}%')
+print(f'top-20 overlap mean {overlap.mean():.2f}')
+dis = ta != tb
+if dis.any():
+    print(f'expected top-1/top-2 margin at disagreements: median {np.median(margin[dis]):.4g} max {margin[dis].max():.4g}')
+if targets is not None and (targets >= 0).any():
+    v = targets >= 0
+    na = -la[v, targets[v]]
+    nb = -lb[v, targets[v]]
+    print(f'next-token NLL over {v.sum()} rows: expected {na.mean():.4f} actual {nb.mean():.4f} '
+          f'(ppl {np.exp(na.mean()):.3f} vs {np.exp(nb.mean()):.3f}); actual better on {(nb < na).sum()} rows')
+    print(f'next-token top-1 accuracy: expected {(ta[v] == targets[v]).mean() * 100:.2f}% actual {(tb[v] == targets[v]).mean() * 100:.2f}%')

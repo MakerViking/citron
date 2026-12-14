@@ -1,0 +1,40 @@
+#!/usr/bin/env ruby
+# Time pooled indexer scorers on one prompt window from device-local memory.
+# usage: bench-qwen4-scores [shader[:rows]...]  (default qwen4_scores_prompt:32)
+# env: TOKENS (1024), END (16384: position after the window), REPS (10)
+ENV['CITRON_PROFILE'] ||= '1'
+require_relative '../lib/citron/compute'
+vk = Citron::Compute
+rng = Random.new(7)
+tokens = Integer(ENV.fetch('TOKENS','1024'))
+finish = Integer(ENV.fetch('END','16384'))
+keep = 512
+positions = Array.new(tokens) { |i| finish-tokens+i }
+stride = finish/4+4
+query = 0
+keys = query+tokens*512
+pos = keys+stride*64
+out = pos+tokens
+words = out+tokens*stride
+shader = ->(name) { File.expand_path("../build/#{name}.spv",__dir__) }
+specs = (ARGV.empty? ? ['qwen4_scores_prompt:32'] : ARGV).map { |a| n,r = a.split(':'); [n,Integer(r || 32)] }
+specs.each do |name,rows|
+  vk.open(words*4,shader.call('qwen4_scores_prompt')) do |ctx,arena|
+    code = File.binread(shader.call(name))
+    vk.check(ENV['WAVE32'] ? vk.add_wave32_variant(ctx,code,code.size,0,nil) : vk.add_kernel(ctx,code,code.size))
+    arena[query*4,tokens*512*4] = Array.new(tokens*512) { rng.rand*2-1 }.pack('e*')
+    arena[keys*4,stride*64*4] = Array.new(stride*128) { rng.rand(0x2400..0x3c00) | (rng.rand(2)<<15) }.pack('v*')
+    arena[pos*4,tokens*4] = positions.pack('L*')
+    vk.check(vk.upload(ctx))
+    reps = Integer(ENV.fetch('REPS','10'))
+    args = [query,keys,out,pos,keep,stride,tokens].pack('L*').ljust(64,"\0")
+    reps.times { vk.record_grid(ctx,1,args,256,(tokens+rows-1)/rows,1) }
+    vk.check(vk.finish(ctx))
+    vk.check(vk.run(ctx))
+    buf = "\0"*(8*reps)
+    n = vk.last_times(ctx,buf,reps)
+    dt = buf.unpack('d*').first(n).min/1e3
+    macs = positions.sum { |p| (p+1)/4 }*512.0
+    puts "%-28s %8.3f ms per %d tokens ending at %d (%.2f TMAC/s)" % [name,dt*1e3,tokens,finish,macs/dt/1e12]
+  end
+end

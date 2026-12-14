@@ -92,7 +92,7 @@ module Citron
       @defaults = Sampling.new(reasoning: reasoning, draft: draft, **sampling_options)
       @model = GGUF.new(path)
       Compute.gpu_index = gpu_index
-      @capacity = context_size || Generation.fit_context(@model, Qwen4.prefill_batch(Fit::DEFAULT_CONTEXT, model: @model, capacity: Fit::DEFAULT_CONTEXT, verifier: !!draft, looped: looped))
+      @capacity = context_size || Generation.fit_context(@model, Qwen4.prefill_batch(Fit::DEFAULT_CONTEXT, model: @model, capacity: Fit::DEFAULT_CONTEXT, verifier: !!draft, looped: looped), draft: draft)
       Generation.validate_model(@model, @capacity)
       @name = @model.metadata.fetch('general.name', File.basename(path, '.gguf'))
       @draft, @gpu_index = draft, gpu_index

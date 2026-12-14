@@ -9,6 +9,10 @@ module Citron
     MATRIX_FORMAT = {'BF16'=>16, 'Q8_0'=>40, 'Q6_K'=>46}.freeze
     attr_reader :taps
 
+    # Device-local arena: weights (except a head shared with the target), the
+    # K/V ring and scratch. The selector tables live in host-visible memory.
+    def device_bytes = @words*4
+
     def initialize(path,width,target:nil)
       @model = GGUF.new(path)
       meta = @model.metadata

@@ -1,0 +1,164 @@
+#!/usr/bin/env ruby
+# Locate the first layer where a verification row differs from sequential
+# decoding. DFlash2 is lossless only if every verification row equals the
+# scalar decode step for the same token bit for bit.
+#
+# Every layer gets its own group with a feature tap (the normalized, gated
+# input of its attention block), so the taps expose each layer's input
+# stream. For each verification width the script verifies WIDTH suffix
+# tokens, rolls back, decodes the same tokens one at a time, and compares
+# the taps and the candidate rows of each row. (bench-qwen4-verifier checks
+# rollback and partial commits.)
+#
+# --tap selects the probe in each layer: hc_attn (default, the attention
+# block's mixed input), branch (the attention or DeltaNet block's output),
+# hc_ffn (the FFN's mixed input); inside DeltaNet layers also qkvz and
+# beta_alpha (the input projections), core (the recurrent update's output)
+# and gated (the normalized, gated core that feeds ssm_out), and conv (the
+# causal convolution output).
+#
+# Usage: check-verify-rows [--context-size N] [--prefill-batch N] [--widths 2,3,..] [--tap POINT] MODEL.gguf PROMPT.txt
+require_relative '../lib/citron/qwen4_verifier'
+require 'optparse'
+$stdout.sync = true
+
+TAPS = %w[hc_attn hc_ffn branch qkvz beta_alpha conv core gated].freeze
+capacity = 8192
+batch = nil
+widths = (2..8).to_a
+tap = 'hc_attn'
+parser = OptionParser.new do |opts|
+  opts.banner = "Usage: #{$0} [--context-size N] [--prefill-batch N] [--widths LIST] [--tap POINT] MODEL.gguf PROMPT.txt"
+  opts.on('--prefill-batch N', Integer, 'Prompt batch width (default: the verifier default)') { |n| batch = n }
+  opts.on('--context-size N', Integer, 'Context capacity in tokens (default 8192)') { |n| capacity = n }
+  opts.on('--widths LIST', 'Verification widths, 2 to 8 (default all)') { |s| widths = s.split(',').map { |w| Integer(w) } }
+  opts.on('--tap POINT', TAPS, "Probe in each layer: #{TAPS.join(', ')}") { |t| tap = t }
+end
+begin
+  parser.parse!
+rescue OptionParser::ParseError => e
+  abort "#{e.message}\n#{parser}"
+end
+abort parser.to_s unless ARGV.size == 2 && widths.all? { |w| w.between?(2,8) }
+TAP = tap
+
+module Citron
+  class Qwen4VerifierGraph
+    private
+
+    def mix(x, prefix, **kwargs)
+      @combines = 0 if prefix == 'hc_attn'
+      result = Qwen4PromptGraph.instance_method(:mix).bind(self).call(x, prefix, **kwargs)
+      take(result.first) if prefix == TAP
+      result
+    end
+
+    def combine(x, branch, inject)
+      @combines = (@combines || 0) + 1
+      take(branch) if TAP == 'branch' && @combines == 1
+      super
+    end
+
+    def matrix(name, x)
+      y = super
+      take(y) if "attn_#{TAP}" == name || "ssm_#{TAP}" == name || (TAP == 'qkvz' && name == 'attn_qkv_gate')
+      y
+    end
+
+    def record(kernel, groups, *args)
+      take(args[7]) if TAP == 'core' && kernel.zero? && args[0] == 2 && args.size > 7
+      take(args[4]) if TAP == 'conv' && kernel.zero? && args[0] == 1
+      super
+    end
+
+    # Verification rows keep the convolution output in the commit inputs
+    # instead (qwen4_delta_input), one 128*(2kh+vh)-channel row per row.
+    def recurrent_commit(inputs, coefficients, state, kh, vh)
+      @tap_rows = inputs if TAP == 'conv' && @tap_layers.include?(@layer)
+      @recurrent_commits << [inputs, coefficients, state, kh, vh]
+    end
+
+    def elementwise(op, a, b, size)
+      y = super
+      take(y) if TAP == 'gated' && op == 24
+      y
+    end
+
+    def take(buffer)
+      return unless @tap_layers.include?(@layer)
+      raise 'multiple feature taps in one group' if @tap
+      @tap = buffer
+      @tap_layer = @layer
+      @tap_words = @strides.fetch(buffer)
+    end
+
+    def extra_transfer_ranges
+      # The full-batch feature schedule always reads @emb words per row.
+      ranges = @tap ? [[@tap, [@tap_words,@emb].max*@batch]] : []
+      ranges << [@tap_rows, 8*@tap_words] if @tap_rows
+      ranges << [@raw_logits,@vocab_size] if @raw_logits
+      ranges
+    end
+
+    def record_aux_outputs(ctx, width)
+      return unless @tap
+      return if width == @batch && width > TAIL_WIDTH
+      Compute.output(ctx, (width.between?(2,8) && @tap_rows || @tap)*4, width*@tap_words*4)
+    end
+  end
+end
+
+path, prompt = ARGV
+model = Citron::GGUF.new(path)
+vocab = Citron::Vocab.open(path)
+begin
+  ids = Citron::Vocab.tokens(vocab, File.binread(prompt))
+  suffix = Citron::Vocab.tokens(vocab, "HTTP/2 flow control applies to both stream and connection windows. " * 8)
+ensure
+  Citron::Vocab.close(vocab)
+end
+layers = model.metadata.fetch('qwen4exp.block_count') - model.metadata.fetch('qwen4exp.nextn_predict_layers')
+batch ||= Citron::Qwen4.prefill_batch(ids.size, model: model, capacity: capacity, verifier: true)
+puts "prompt #{ids.size} tokens, batch #{batch}, context #{capacity}, tap #{TAP}"
+
+def taps(v, rows)
+  v.instance_variable_get(:@active).filter_map do |g, _, arena|
+    next unless g.tap
+    words = g.instance_variable_get(:@tap_words)
+    at = rows > 1 && g.instance_variable_get(:@tap_rows) || g.tap
+    [g.instance_variable_get(:@tap_layer), arena[at*4, rows*words*4].unpack('e*').each_slice(words).to_a]
+  end.to_h
+end
+
+failures = 0
+Citron::Qwen4Verifier.open(model, capacity, batch: batch, taps: (0...layers).to_a) do |v|
+  v.prefill(ids)
+  offset = 0
+  widths.each do |width|
+    tokens = suffix.slice(offset, width)
+    rows = v.verify(tokens)
+    verified = taps(v, width)
+    v.commit(0)
+    width.times do |r|
+      row = v.step(tokens[r])
+      stepped = taps(v, 1)
+      first = verified.keys.sort.find { |l| verified[l][r] != stepped[l][0] }
+      if first.nil? && row == rows[r]
+        puts "width #{width} row #{r}: identical"
+        next
+      end
+      failures += 1
+      if first
+        a, b = verified[first][r], stepped[first][0]
+        diff = a.zip(b).map { |x, y| (x-y).abs }
+        bad = diff.count(&:positive?)
+        puts "width #{width} row #{r}: first differing layer #{first} #{TAP} (#{bad}/#{b.size} values, max |diff| #{diff.max}, ref max #{b.map(&:abs).max})"
+      else
+        puts "width #{width} row #{r}: all layer taps identical, output candidates differ"
+      end
+    end
+    offset += width
+  end
+end
+puts failures.zero? ? 'all verification rows match sequential decoding' : "#{failures} mismatching rows"
+exit(failures.zero? ? 0 : 1)

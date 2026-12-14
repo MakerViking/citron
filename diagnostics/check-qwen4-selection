@@ -171,8 +171,9 @@ position = keys+pools*64
 scalar = position+count
 tiled = scalar+count*pools
 short = tiled+count*pools
-vk.open((short+count*pools)*4, File.expand_path('../build/decode_qwen4.spv', __dir__)) do |ctx,arena|
-  %w[qwen4_scores_prompt qwen4_scores_short].each do |shader|
+rdna2 = short+count*pools
+vk.open((rdna2+count*pools)*4, File.expand_path('../build/decode_qwen4.spv', __dir__)) do |ctx,arena|
+  %w[qwen4_scores_prompt qwen4_scores_short qwen4_scores_rdna2].each do |shader|
     code = File.binread(File.expand_path("../build/#{shader}.spv", __dir__))
     vk.check(vk.add_kernel(ctx,code,code.bytesize))
   end
@@ -182,17 +183,20 @@ vk.open((short+count*pools)*4, File.expand_path('../build/decode_qwen4.spv', __d
   arena[position*4,count*4] = positions.pack('L*')
   # The unwritten causal tail must retain its initial contents.
   sentinel = [0xdeadbeef].pack('L')*(count*pools)
-  [scalar,tiled,short].each { |at| arena[at*4,sentinel.bytesize] = sentinel }
+  [scalar,tiled,short,rdna2].each { |at| arena[at*4,sentinel.bytesize] = sentinel }
   count.times do |t|
     params = [30,query+t*512,keys,scalar+t*pools,position+t,512]
     vk.record(ctx,0,params.pack('L*').ljust(64,"\0"),512)
   end
-  [[tiled,32,1],[short,8,2]].each do |dest,width,kernel|
+  [[tiled,32,1],[short,8,2],[rdna2,32,3]].each do |dest,width,kernel|
     params = [query,keys,dest,position,512,pools,count]
     vk.record_grid(ctx,kernel,params.pack('L*').ljust(64,"\0"),512,(count+width-1)/width,1)
   end
   vk.check(vk.finish(ctx))
   vk.check(vk.run(ctx))
+  # The RDNA2 scorer keeps qwen4_scores_prompt's arithmetic: bit-identical scores.
+  abort 'qwen4_scores_rdna2 differs from qwen4_scores_prompt' unless arena[rdna2*4,sentinel.bytesize] == arena[tiled*4,sentinel.bytesize]
+  puts "qwen4_scores_rdna2 matched qwen4_scores_prompt bit for bit across #{count*pools} scores"
   {'qwen4_scores_prompt' => tiled, 'qwen4_scores_short' => short}.each do |name,dest|
     next if arena[dest*4,sentinel.bytesize] == arena[scalar*4,sentinel.bytesize]
     a, b = [dest,scalar].map { |at| arena[at*4,sentinel.bytesize].unpack('e*') }

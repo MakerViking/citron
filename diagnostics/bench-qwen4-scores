@@ -28,7 +28,8 @@ specs.each do |name,rows|
     vk.check(vk.upload(ctx))
     reps = Integer(ENV.fetch('REPS','10'))
     args = [query,keys,out,pos,keep,stride,tokens].pack('L*').ljust(64,"\0")
-    reps.times { vk.record_grid(ctx,1,args,256,(tokens+rows-1)/rows,1) }
+    gx = Integer(ENV.fetch("GX","256"))
+    reps.times { vk.record_grid(ctx,1,args,gx,(tokens+rows-1)/rows,1) }
     vk.check(vk.finish(ctx))
     vk.check(vk.run(ctx))
     buf = "\0"*(8*reps)

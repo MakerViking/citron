@@ -349,6 +349,7 @@ module Citron
       if kernel.zero? && args.first == 31 && (grid = @pool_score_grids[args[1]])
         scores = args[1]
         slots = @partial_slots.fetch(scores)
+        warn "DEBUG scores slots=#{slots} first=#{first} count=#{count} blocks=#{@strides.fetch(scores)}" if ENV["CITRON_DEBUG_ATTN"]
         _,score_groups,score_args = grid
         (first...first+count).step(slots) do |start|
           n = [slots,first+count-start].min
@@ -369,7 +370,16 @@ module Citron
     end
 
     # Without matrix cores, the FP32 32-row scorer replaces qwen4_scores_matrix.
-    def rdna2_scores_kernel = 'qwen4_scores_prompt'
+    # qwen4_scores_rdna2 computes qwen4_scores_prompt's scores bit for bit
+    # with an unrolled key loop.
+    def rdna2_scores_kernel = ENV.fetch('CITRON_RDNA2_SCORER','qwen4_scores_rdna2')
+
+    # Rows of pooled indexer scores per scoring window. Each window is scored
+    # and then selected before the next one reuses the buffer. RDNA2's FP32
+    # scorer needs wider windows than the matrix scorer to amortize its query
+    # loads and dispatch.
+    RDNA2_SCORE_ROWS = Integer(ENV.fetch('CITRON_RDNA2_SCORE_ROWS','256'))
+    def score_rows = [@matrix ? 64 : RDNA2_SCORE_ROWS, @batch].min
 
     # Retain each selected position's softmax weight once. Four value sums per
     # channel preserve the scalar tile order while avoiding a 256-channel
@@ -782,7 +792,7 @@ module Citron
         args[0], args[9], args[13] = 45, stride.(k), prefix_state(ring) if rows > 1
         [[0, 1, args]]
       end
-      slots = [64,@batch].min
+      slots = score_rows
       scores = alloc(blocks,rows:slots)
       @partial_slots[scores] = slots
       record(0, [(blocks+3)/4,512].min, 30, query, pooled, scores, @position, budget/pool)

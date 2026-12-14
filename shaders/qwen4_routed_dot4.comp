@@ -15,11 +15,15 @@
 // Gate/up (second_format != 0, 2048 columns): lane l of a wave owns blocks l
 // and l+32 of two rows of both matrices. Down (512 columns): a 16-lane
 // cluster owns one block per lane of DOWN_ROWS rows; a wave holds two clusters.
-layout(local_size_x=128) in;
+#ifndef WAVES
+#define WAVES 4
+#endif
+layout(local_size_x=32*WAVES) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(constant_id=0) const uint first_format=304;
 layout(constant_id=1) const uint second_format=48;
 layout(push_constant) uniform Params { uint x,qx,outvec,cols,a,b,residual,inv,tables,rows,ids,first_stride,second_stride,slot_input,used,order; } p;
+#define FULL_RATE_NEGATE
 #include "tile_dot.glsl"
 
 #ifndef DOWN_ROWS
@@ -29,7 +33,6 @@ const bool FUSED=second_format!=0;
 // Per-lane values per assignment and assignments per reduction batch.
 const uint NV=FUSED ? 4 : DOWN_ROWS;
 const uint JB=FUSED ? 8 : 16/DOWN_ROWS;
-const uint WAVES=4;
 const uint WAVE_WORDS=JB*NV*36;
 shared float partial[WAVES*WAVE_WORDS];
 
@@ -97,6 +100,9 @@ void main() {
     uint descriptor=w[p.order+gl_WorkGroupID.y];
     uint count=descriptor>>24;
     if(count==0) return;
+#ifdef PROLOGUE_ONLY
+    count=1;
+#endif
     uint offset=p.order+gl_NumWorkGroups.y+(descriptor&0xffffffu);
     uint id=w[p.ids+w[offset]];
     uint first=p.a+id*p.first_stride,second=p.b+id*p.second_stride;
@@ -105,11 +111,11 @@ void main() {
     uint blocks=p.cols/32;
     bool with_sum=needs_sum(fmt) || (FUSED && needs_sum(uf));
     if(FUSED) {
-        // Rows row and row+4 of this workgroup's eight.
-        uint row=gl_WorkGroupID.x*8+wave;
+        // Rows row and row+WAVES of this workgroup's 2*WAVES.
+        uint row=gl_WorkGroupID.x*(2*WAVES)+wave;
         QuantBlock a0,b0,u0,v0,a1,b1,u1,v1;
         uint i=row*blocks+lane;
-        uint i2=i+4*blocks;
+        uint i2=i+WAVES*blocks;
         load_quant_block(first,fmt,i,a0);
         load_quant_block(first,fmt,i2,b0);
         load_quant_block(first,fmt,i+32,a1);
@@ -155,7 +161,7 @@ void main() {
             if(v%2==0 && j<n) {
                 float gate=sum;
                 gate=gate/(1.0+exp(-gate))*other;
-                w[p.outvec+job*p.rows+row+4*(v/2)]=floatBitsToUint(gate);
+                w[p.outvec+job*p.rows+row+WAVES*(v/2)]=floatBitsToUint(gate);
             }
             subgroupMemoryBarrierShared();
             subgroupBarrier();

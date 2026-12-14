@@ -194,13 +194,14 @@ layers.each do |layer|
     stages = {ref_gu: (0...grids.size), ref_down: (grids.size + (jobs*rows/32+32767)/32768...dispatches.size)}
     candidates.each do |c|
       fused = false
-      down_rows = Integer(ENV.fetch('DOWN_ROWS',2))
+      down_rows = Integer(ENV.fetch('DOWN_ROWS',4))
       first = dispatches.size
-      gu.call(cand_hidden,kernels.fetch([c,:gu]),rows/8,0)
+      waves = Integer(ENV.fetch('WAVES',4))
+      gu.call(cand_hidden,kernels.fetch([c,:gu]),rows/(2*waves),0)
       stages[[c,:gu]] = (first...dispatches.size)
       quantize.call(cand_hidden,cand_hq) unless fused
       first = dispatches.size
-      dn.call(hq,cand_out,kernels.fetch([c,:down]),cols/(8*down_rows))
+      dn.call(hq,cand_out,kernels.fetch([c,:down]),cols/(2*waves*down_rows))
       stages[[c,:down]] = (first...dispatches.size)
     end
     dispatches.each { |k,params,gx,gy| vk.record_grid(ctx,k,params.pack('L16'),gx,gy,1) }
@@ -239,8 +240,11 @@ layers.each do |layer|
           puts "    bad values found elsewhere in reference: #{perm}/2000"
           puts "    first bad: #{bad.first(5).map { |i| [i/width,i%width,x[i],y[i]] }.inspect}"
         end
-        num = x.zip(y).sum { |u,v| (u-v)**2 }; den = x.sum { |u| u*u }
-        maxabs = x.zip(y).map { |u,v| (u-v).abs }.max
+        nans = y.count(&:nan?)
+        pairs = x.zip(y).reject { |u,v| u.nan? || v.nan? }
+        num = pairs.sum { |u,v| (u-v)**2 }; den = pairs.sum { |u,_| u*u }
+        maxabs = pairs.map { |u,v| (u-v).abs }.max
+        label = "#{label} (#{nans} NaN)"
         "#{label} DIFF n=#{diff} maxabs=#{'%.3g' % maxabs} relL2=#{'%.3g' % Math.sqrt(num/den)}"
       end
       puts '  %-28s gate/up %7.3f ms  down %7.3f ms  %s' % [c,ms[stages[[c,:gu]]],ms[stages[[c,:down]]],verdict.join(', ')]

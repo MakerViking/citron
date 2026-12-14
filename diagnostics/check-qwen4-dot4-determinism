@@ -1,0 +1,51 @@
+#!/usr/bin/env ruby
+# Run qwen4_sparse_dot4 and qwen4_sparse_dot4_split (+ qwen4_sparse_matrix_end)
+# REPS times into separate outputs and require bitwise-identical results
+# (a check for LDS races). Random K/V rows, random selections, mixed lengths.
+# usage: check-qwen4-dot4-determinism   (env SEED, TOKENS, REPS)
+require_relative '../lib/citron/compute'
+vk = Citron::Compute
+rng = Random.new(Integer(ENV.fetch('SEED','7')))
+heads, kvheads, tokens, reps = 16, 2, Integer(ENV.fetch('TOKENS','64')), Integer(ENV.fetch('REPS','16'))
+pools = 1024
+sel_stride = 2052/4+1
+tiles = 132; splits = (tiles+7)/8; stride = heads*splits*258
+words = 0
+take = ->(n) { b=words; words+=n; b }
+q = take.call(tokens*heads*256); gate = take.call(tokens*heads*512)
+k, v = 2.times.map { take.call(pools*4*kvheads*68) }
+last = take.call(tokens); selected = take.call(tokens*sel_stride)
+scratch = take.call(tokens*stride)
+outs = reps.times.map { take.call(tokens*heads*256) }
+souts = reps.times.map { take.call(tokens*heads*256) }
+shader = ->(n) { File.expand_path("../build/#{n}.spv",__dir__) }
+vk.open(words*4,shader.call('qwen4_sparse_dot4')) do |ctx,arena|
+  %w[qwen4_sparse_dot4_split qwen4_sparse_matrix_end].each { |n| c=File.binread(shader.call(n)); vk.check(vk.add_kernel(ctx,c,c.size)) }
+  arena[q*4,tokens*heads*1024] = Array.new(tokens*heads*256) { (rng.rand*2-1)*16 }.pack('e*')
+  arena[gate*4,tokens*heads*2048] = Array.new(tokens*heads*512) { rng.rand*2-1 }.pack('e*')
+  [k,v].each { |a| arena[a*4,pools*4*kvheads*68*4] = (0...pools*4*kvheads).map { rng.bytes(256)+Array.new(8){0x1c00+rng.rand(0x800)}.pack('v*') }.join }
+  lasts = Array.new(tokens) { |t| t%4==0 ? rng.rand(2052) : 2047+rng.rand(5) }
+  arena[last*4,tokens*4] = lasts.pack('L*')
+  tokens.times { |t| arena[(selected+t*sel_stride)*4,sel_stride*4] = (0...pools).to_a.sample(sel_stride,random:rng).pack('L*') }
+  grid = ->(id,args,x,y,z) { vk.record_grid(ctx,id,args.pack('L*').ljust(64,"\0"),x,y,z) }
+  reps.times do |r|
+    grid.call(0,[q,k,v,outs[r],last,selected,gate,heads,kvheads,sel_stride],1,tokens,kvheads)
+    grid.call(1,[q,k,v,scratch,last,selected,splits,heads,kvheads,sel_stride,stride,0],splits,tokens,kvheads)
+    grid.call(2,[scratch,gate,souts[r],last,stride,0,heads,splits],heads,tokens,1)
+  end
+  vk.check(vk.finish(ctx)); vk.check(vk.run(ctx))
+  n = tokens*heads*256*4
+  failed = false
+  [['gated',outs],['split',souts]].each do |name,list|
+    ref = arena[list[0]*4,n]
+    bad = list.count { |o| arena[o*4,n] != ref }
+    fin = ref.unpack('e*').all?(&:finite?)
+    puts "#{name}: #{bad}/#{reps-1} reps differ from rep 0, finite=#{fin}"
+    failed ||= bad > 0 || !fin
+  end
+  a = arena[outs[0]*4,n].unpack('e*'); b = arena[souts[0]*4,n].unpack('e*')
+  diff = a.zip(b).map { |x,y| (x-y).abs }.max
+  puts "gated vs split max abs %.3g" % diff
+  abort 'FAIL' if failed || diff > 2e-3
+  puts 'PASS'
+end

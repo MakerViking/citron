@@ -1,0 +1,195 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+// Routed expert projections over expert-sorted segments for GPUs without
+// matrix cores (RDNA2). Same arithmetic as qwen4_segment_prompt, bit for bit:
+// each lane keeps the compact blocks of its output channels in registers for
+// the whole segment and forms exactly the same per-lane float value, but the
+// cross-lane sum no longer runs as a DPP reduction per output. Lanes park the
+// per-lane values of a batch of assignments in shared memory and one lane per
+// output adds them in the same balanced pairwise tree that the clustered
+// reduction uses. Requires wave32 (add_wave32_variant).
+//
+// Gate/up (second_format != 0, 2048 columns): lane l of a wave owns blocks l
+// and l+32 of two rows of both matrices. Down (512 columns): a 16-lane
+// cluster owns one block per lane of DOWN_ROWS rows; a wave holds two clusters.
+layout(local_size_x=128) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(constant_id=0) const uint first_format=304;
+layout(constant_id=1) const uint second_format=48;
+layout(push_constant) uniform Params { uint x,qx,outvec,cols,a,b,residual,inv,tables,rows,ids,first_stride,second_stride,slot_input,used,order; } p;
+#include "tile_dot.glsl"
+
+#ifndef DOWN_ROWS
+#define DOWN_ROWS 4
+#endif
+const bool FUSED=second_format!=0;
+// Per-lane values per assignment and assignments per reduction batch.
+const uint NV=FUSED ? 4 : DOWN_ROWS;
+const uint JB=FUSED ? 8 : 16/DOWN_ROWS;
+const uint WAVES=4;
+const uint WAVE_WORDS=JB*NV*36;
+shared float partial[WAVES*WAVE_WORDS];
+
+// One Q8 activation block: scale, 32 codes and (for Q4_K/Q5_K) the code sum.
+struct Activation { float scale; uint codes[8]; int sum; };
+
+Activation load_activation(uint q,bool with_sum) {
+    Activation x;
+    x.scale=uintBitsToFloat(w[q]);
+    [[unroll]] for(uint j=0;j<8;j++) x.codes[j]=w[q+1+j];
+    x.sum=with_sum ? int(w[q+9]) : 0;
+    return x;
+}
+
+bool needs_sum(uint fmt) { return fmt==G_Q4 || fmt==G_Q5; }
+
+// quant_dot on preloaded activations. Integer sums are exact in any order, so
+// formats that only consume the block total take one accumulation chain.
+float segment_dot(QuantBlock block,uint fmt,Activation x) {
+    bool total_only=fmt==G_Q8 || fmt==G_IQ4XS || fmt==G_Q4 || fmt==G_Q5 || fmt==G_IQ3S || fmt==G_IQ3XXS;
+    ivec2 sums=ivec2(0),xsums=ivec2(0);
+    if(total_only) {
+        [[unroll]] for(uint j=0;j<8;j++) sums.x+=dotPacked4x8EXT(int(block.codes[j]),int(x.codes[j]));
+    } else {
+        [[unroll]] for(uint h=0;h<2;h++) {
+            [[unroll]] for(uint j=0;j<4;j++) {
+                int v=int(x.codes[4*h+j]);
+                sums[h]+=dotPacked4x8EXT(int(block.codes[4*h+j]),v);
+                if(fmt==G_Q2) xsums[h]+=dotPacked4x8EXT(0x01010101,v);
+            }
+        }
+    }
+    return finish_quant_dot(block,fmt,x.scale,sums,xsums,needs_sum(fmt) ? x.sum : 0);
+}
+
+float add_exact(float a,float b) { precise float r=a+b; return r; }
+
+// Word index of value v of batch slot j for lane l. Rows of 36 words keep
+// the per-lane writes and the 16-byte reads of eight rows conflict-free, and
+// leave the lane as the only per-lane term of the address.
+uint slot_word(uint wave,uint j,uint v,uint l) {
+    return wave*WAVE_WORDS+(j*NV+v)*36+l;
+}
+
+void park(uint wave,uint j,uint v,uint l,float value) {
+    partial[slot_word(wave,j,v,l)]=value;
+}
+
+// Balanced pairwise sum of 2^levels consecutive parked lane values starting at
+// lane `start`, the order of subgroupClusteredAdd on RDNA.
+float tree_sum(uint wave,uint j,uint v,uint start,const uint count) {
+    float s[32];
+    [[unroll]] for(uint g=0;g<count/4;g++) {
+        uint at=slot_word(wave,j,v,start+4*g);
+        vec4 four=vec4(partial[at],partial[at+1],partial[at+2],partial[at+3]);
+        s[2*g]=add_exact(four.x,four.y);
+        s[2*g+1]=add_exact(four.z,four.w);
+    }
+    [[unroll]] for(uint n=count/4;n>=1;n/=2)
+        [[unroll]] for(uint i=0;i<n;i++) s[i]=add_exact(s[2*i],s[2*i+1]);
+    return s[0];
+}
+
+void main() {
+    uint descriptor=w[p.order+gl_WorkGroupID.y];
+    uint count=descriptor>>24;
+    if(count==0) return;
+    uint offset=p.order+gl_NumWorkGroups.y+(descriptor&0xffffffu);
+    uint id=w[p.ids+w[offset]];
+    uint first=p.a+id*p.first_stride,second=p.b+id*p.second_stride;
+    uint fmt=(first_format&255u)-32,uf=second_format-32;
+    uint lane=gl_SubgroupInvocationID,wave=gl_SubgroupID;
+    uint blocks=p.cols/32;
+    bool with_sum=needs_sum(fmt) || (FUSED && needs_sum(uf));
+    if(FUSED) {
+        // Rows row and row+4 of this workgroup's eight.
+        uint row=gl_WorkGroupID.x*8+wave;
+        QuantBlock a0,b0,u0,v0,a1,b1,u1,v1;
+        uint i=row*blocks+lane;
+        uint i2=i+4*blocks;
+        load_quant_block(first,fmt,i,a0);
+        load_quant_block(first,fmt,i2,b0);
+        load_quant_block(first,fmt,i+32,a1);
+        load_quant_block(first,fmt,i2+32,b1);
+        load_quant_block(second,uf,i,u0);
+        load_quant_block(second,uf,i2,v0);
+        load_quant_block(second,uf,i+32,u1);
+        load_quant_block(second,uf,i2+32,v1);
+        for(uint t=0;t<count;t+=JB) {
+            uint n=min(count-t,JB);
+            uint jobs=w[offset+t+min(lane,n-1)];
+            uint tokens=p.slot_input!=0 ? jobs : jobs/p.used;
+            // Shuffle plain token indices, not addresses: the shared-workspace
+            // build keeps p.qx as a static base this way.
+            // Fetch the next assignment's activations before using these.
+            uint q=p.qx+(subgroupShuffle(tokens,0)*blocks+lane)*10;
+            Activation x0=load_activation(q,with_sum),x1=load_activation(q+320,with_sum);
+            [[unroll]] for(uint m=0;m<JB;m++) {
+                if(m>=n) break;
+                Activation y0,y1;
+                if(m+1<JB) {
+                    q=p.qx+(subgroupShuffle(tokens,min(m+1,n-1))*blocks+lane)*10;
+                    y0=load_activation(q,with_sum);
+                    y1=load_activation(q+320,with_sum);
+                }
+                vec2 gate=vec2(segment_dot(a0,fmt,x0),segment_dot(b0,fmt,x0));
+                vec2 up=vec2(segment_dot(u0,uf,x0),segment_dot(v0,uf,x0));
+                gate+=vec2(segment_dot(a1,fmt,x1),segment_dot(b1,fmt,x1));
+                up+=vec2(segment_dot(u1,uf,x1),segment_dot(v1,uf,x1));
+                park(wave,m,0,lane,gate.x);
+                park(wave,m,1,lane,up.x);
+                park(wave,m,2,lane,gate.y);
+                park(wave,m,3,lane,up.y);
+                x0=y0; x1=y1;
+            }
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+            // Lane 4j+2k+u sums gate (u=0) or up (u=1) of row k for slot j.
+            uint j=lane/4,v=lane%4;
+            float sum=tree_sum(wave,min(j,n-1),v,0,32);
+            float other=subgroupShuffleXor(sum,1);
+            uint job=subgroupShuffle(jobs,j);
+            if(v%2==0 && j<n) {
+                float gate=sum;
+                gate=gate/(1.0+exp(-gate))*other;
+                w[p.outvec+job*p.rows+row+4*(v/2)]=floatBitsToUint(gate);
+            }
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+        }
+    } else {
+        // DOWN_ROWS consecutive rows per 16-lane cluster.
+        uint col=lane%16,cluster=lane/16;
+        uint row=(gl_WorkGroupID.x*(2*WAVES)+2*wave+cluster)*DOWN_ROWS;
+        QuantBlock a[DOWN_ROWS];
+        [[unroll]] for(uint r=0;r<DOWN_ROWS;r++) load_quant_block(first,fmt,(row+r)*blocks+col,a[r]);
+        for(uint t=0;t<count;t+=JB) {
+            uint n=min(count-t,JB);
+            uint jobs=w[offset+t+min(lane,n-1)];
+            uint tokens=p.slot_input!=0 ? jobs : jobs/p.used;
+            Activation x=load_activation(p.qx+(subgroupShuffle(tokens,0)*blocks+col)*10,with_sum);
+            [[unroll]] for(uint m=0;m<JB;m++) {
+                if(m>=n) break;
+                Activation y;
+                if(m+1<JB) y=load_activation(p.qx+(subgroupShuffle(tokens,min(m+1,n-1))*blocks+col)*10,with_sum);
+                [[unroll]] for(uint r=0;r<DOWN_ROWS;r++) park(wave,m,r,lane,segment_dot(a[r],fmt,x));
+                x=y;
+            }
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+            // Lane (j*2+c)*DOWN_ROWS+r sums row r of cluster c for slot j.
+            uint r=lane%DOWN_ROWS,c=(lane/DOWN_ROWS)%2,j=lane/(2*DOWN_ROWS);
+            float sum=tree_sum(wave,min(j,n-1),r,16*c,16);
+            uint job=subgroupShuffle(jobs,j);
+            if(j<n) {
+                uint dest=(gl_WorkGroupID.x*(2*WAVES)+2*wave+c)*DOWN_ROWS+r;
+                w[p.outvec+job*p.rows+dest]=floatBitsToUint(sum);
+            }
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+        }
+    }
+}

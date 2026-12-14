@@ -165,7 +165,7 @@ module Citron
     end
 
     def variant_loader(shader)
-      return :add_wave32_variant if %w[qwen4_backbone_wmma qwen4_routed_wmma tile_matvec qwen4_ffn_verify_input qwen4_ffn_reuse_gate qwen4_ffn_verify_down qwen4_ffn_gate qwen4_ffn_down qwen4_ffn_gate_grouped qwen4_ffn_down_grouped qwen4_ffn_gate_rows4 qwen4_ffn_gate_expert_major qwen4_ffn_gate_stream qwen4_expert_fused qwen4_expert_serial qwen4_expert_gate qwen4_expert_down qwen4_expert_down_packed qwen4_control_gate qwen4_control_down].include?(shader)
+      return :add_wave32_variant if %w[qwen4_backbone_wmma qwen4_routed_wmma qwen4_routed_dot4 tile_matvec qwen4_ffn_verify_input qwen4_ffn_reuse_gate qwen4_ffn_verify_down qwen4_ffn_gate qwen4_ffn_down qwen4_ffn_gate_grouped qwen4_ffn_down_grouped qwen4_ffn_gate_rows4 qwen4_ffn_gate_expert_major qwen4_ffn_gate_stream qwen4_expert_fused qwen4_expert_serial qwen4_expert_gate qwen4_expert_down qwen4_expert_down_packed qwen4_control_gate qwen4_control_down].include?(shader)
       super
     end
 
@@ -691,6 +691,13 @@ module Citron
             args[6] = @routed_quant.fetch(args[2]) unless second.zero?
             projection = prompt_kernel('qwen4_routed_wmma',[first,second])
             @prompt_dispatches << [projection,args.pack('L16'),args[9]/64,segments]
+            return
+          end
+          if !@matrix && ENV['CITRON_ROUTED_DOT4'] != '0'
+            # RDNA2: same arithmetic, cross-lane sums through shared memory.
+            # Gate/up covers 8 rows per workgroup, down 32.
+            projection = prompt_kernel('qwen4_routed_dot4',[first,second])
+            @prompt_dispatches << [projection,args.pack('L16'),args[9]/(second.zero? ? 32 : 8),segments]
             return
           end
           projection = prompt_kernel('qwen4_segment_prompt',[first,second])

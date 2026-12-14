@@ -1,0 +1,110 @@
+#!/usr/bin/env ruby
+# Differential check and timing of decode projection kernels on real weights.
+#
+#   bench-decode-matvec MODEL.gguf BASE.spv NEW.spv [--new-groups N] [--wave64] [--tensor SUFFIX]...
+#
+# For each tensor suffix (default: the decode projections of the Qwen4 trunk)
+# the weights of up to 16 layers are loaded in the decode layout. Every layer is
+# projected with both kernels from the same quantized activation. The outputs
+# must agree bit for bit. Rotating over the layers keeps the weights out of the
+# 128 MB Infinity Cache, as in decode. Times are GPU timestamps per dispatch.
+require 'optparse'
+require_relative '../lib/citron/qwen4'
+
+options = { tensors: [], wave64: false, reps: 8, runs: 60, rows_per_group: [4,4] }
+OptionParser.new do |o|
+  o.on('--tensor SUFFIX') { |s| options[:tensors] << s }
+  o.on('--wave64', 'load both kernels without the wave32 request') { options[:wave64] = true }
+  o.on('--reps N', Integer) { |n| options[:reps] = n }
+  o.on('--runs N', Integer) { |n| options[:runs] = n }
+  o.on('--rows BASE,NEW', 'rows per workgroup of each kernel (default 4,4)') { |s| options[:rows_per_group] = s.split(',').map { Integer(_1) } }
+end.parse!
+abort "usage: #{$0} MODEL.gguf BASE.spv NEW.spv [options]" unless ARGV.size == 3
+path, *shaders = ARGV
+vk = Citron::Compute
+weights = Citron::Weights
+model = Citron::GGUF.new(path)
+shard_path = path.sub(/-00001-of-00002\.gguf\z/, '-00002-of-00002.gguf')
+files = { model => path }
+files[Citron::GGUF.new(shard_path)] = shard_path if shard_path != path && File.exist?(shard_path)
+tensors = files.keys.flat_map { |g| g.tensors.values.map { |t| [t, files[g]] } }
+build = File.expand_path('../build', __dir__)
+tables = File.binread(File.join(build, 'iq-tables.bin'))
+suffixes = options[:tensors].empty? ? %w[attn_qkv_gate ssm_beta_alpha ssm_out attn_q attn_k attn_output hc_attn_down_inject indexer.q_proj indexer.k_proj ffn_down_shexp] : options[:tensors]
+rng = Random.new(7)
+
+groups = suffixes.flat_map do |suffix|
+  found = tensors.select { |t,_| t.name =~ /\A(blk\.\d+\.)?#{Regexp.escape(suffix)}\.weight\z/ }
+  puts("#{suffix}: no tensor") if found.empty?
+  found.group_by { |t,_| [t.type, t.dims] }.values.map { |g| [suffix, g] }
+end
+groups.each do |suffix, picked|
+  t0 = picked.first.first
+  cols, rows = t0.dims
+  tile = Citron::Qwen4::TILES[t0.type]
+  format, layout = if tile then tile
+                   elsif t0.type == 'BF16' && cols % 1024 == 0 && rows % 16 == 0 then [15, :half_planes]
+                   else next puts("#{suffix}: unsupported #{t0.type}")
+                   end
+  format |= 1024 if cols == 256 && rows % 16 == 0
+  format |= 512 if cols == 512 && rows % 8 == 0
+  per_group = (format & 1024) != 0 ? 16 : (format & 512) != 0 ? 8 : nil
+  stride = weights.row_size(t0)
+  wwords = (stride * rows + 3) / 4
+  distinct = picked.size
+  # Copies of the distinct layers fill 320 MB so that each weight is evicted
+  # from the Infinity Cache before its next use.
+  slots = [[distinct, (320e6 / (wwords * 4)).ceil].max, 2000].min
+  reps = [[1, 4000 / (2 * slots)].max, options[:reps]].min
+  picked = Array.new(slots) { |i| picked[i % distinct] }
+  x = tables.bytesize / 4
+  qx = x + cols
+  base = qx + cols / 32 * 10
+  outs = base + picked.size * wwords
+  total = outs + 2 * picked.size * rows
+  vk.open(total * 4, File.join(build, 'prepare.spv'), profile_decode: true) do |ctx, arena|
+    loader = options[:wave64] ? :add_variant : :add_wave32_variant
+    shaders.each do |s|
+      code = File.binread(s)
+      vk.check(vk.public_send(loader, ctx, code, code.bytesize, 2, [format, 0].pack('L2')))
+    end
+    arena[0, tables.bytesize] = tables
+    arena[x * 4, cols * 4] = Array.new(cols) { rng.rand * 2 - 1 }.pack('e*')
+    picked.first(distinct).each_with_index do |(t, file), i|
+      File.open(file, 'rb') { |io| weights.load(io, t, arena + (base + i * wwords) * 4, layout == :half_planes, tile_words: layout) }
+    end
+    (distinct...slots).each { |i| arena[(base + i * wwords) * 4, wwords * 4] = arena[(base + (i % distinct) * wwords) * 4, wwords * 4] }
+    vk.check(vk.upload(ctx))
+    vk.record(ctx, 0, [x, 0, 0, 0, 0, qx, 0].pack('L*').ljust(64, "\0"), cols / 32)
+    reps.times do
+      2.times do |k|
+        groups = per_group ? rows / per_group : rows / options[:rows_per_group][k]
+        picked.each_index do |i|
+          params = [x, qx, outs + (2 * i + k) * rows, cols, base + i * wwords, 0, 0, 0, 0, rows] + [0] * 6
+          vk.record_grid(ctx, k + 1, params.pack('L16'), groups, 1, 1)
+        end
+      end
+    end
+    vk.output(ctx, outs * 4, 2 * picked.size * rows * 4)
+    vk.check(vk.finish(ctx))
+    # Keep the GPU busy long enough to reach its sustained clocks and
+    # pool the timestamps of the last runs.
+    all = []
+    options[:runs].times do |r|
+      vk.check(vk.run(ctx))
+      buf = "\0" * (8 * 8192)
+      n = vk.last_times(ctx, buf, 8192)
+      all << buf.unpack('d*').first(n).drop(1) if r >= options[:runs] - 5
+    end
+    times = all.flatten
+    per = picked.size
+    a, b = 2.times.map { |k| times.each_slice(per).select.with_index { |_, j| j % 2 == k }.flatten }
+    med = ->(v) { s = v.sort; s[s.size / 2] * 1000 }
+    same = picked.each_index.all? { |i| arena[(outs + 2 * i * rows) * 4, rows * 4] == arena[(outs + (2 * i + 1) * rows) * 4, rows * 4] }
+    finite = arena[outs * 4, rows * 4].unpack('e*').all?(&:finite?)
+    mb = stride * rows / 1e6
+    printf "%-22s %2d/%-4d %-8s %5dx%-6d %6.2f MB  base %7.2f us (%5.0f GB/s)  new %7.2f us (%5.0f GB/s)  %s%s\n",
+           suffix, distinct, slots, t0.type, cols, rows, mb, med.call(a), mb * 1e3 / med.call(a), med.call(b), mb * 1e3 / med.call(b),
+           same ? 'bit-identical' : 'MISMATCH', finite ? '' : ' (non-finite)'
+  end
+end

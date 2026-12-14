@@ -1,0 +1,103 @@
+#!/usr/bin/env ruby
+# Differential check and timing of generic decode ops (decode_qwen4.spv) whose
+# strided loops were restructured: RMS norm (op 0), the PLE gate (op 27), the
+# split attention merge (op 13), the two argmax passes (op 11) and the head
+# RMS norm with RoPE (op 5).
+#
+#   bench-decode-ops BASE.spv NEW.spv [--runs N]
+#
+# Both kernels read the same random inputs and write separate outputs, which
+# must agree bit for bit.
+require 'optparse'
+require_relative '../lib/citron/compute'
+
+runs = 40
+OptionParser.new { |o| o.on('--runs N', Integer) { |n| runs = n } }.parse!
+abort "usage: #{$0} BASE.spv NEW.spv [--runs N]" unless ARGV.size == 2
+vk = Citron::Compute
+rng = Random.new(5)
+top = 0
+alloc = ->(n) { at = top; top += n; at }
+floats = ->(n, scale = 1.0) { Array.new(n) { (rng.rand * 2 - 1) * scale }.pack('e*') }
+bits = ->(f) { [f].pack('e').unpack1('L') }
+
+# Inputs
+x = alloc.(4 * 2048); nw = alloc.(4 * 2048)
+key = alloc.(4 * 2048); query = alloc.(4 * 2048); value = alloc.(2048)
+heads, dim, splits = 16, 256, 64
+stride = dim + 2
+partial = alloc.(heads * splits * stride); gates = alloc.(heads * 2 * dim); position = alloc.(1)
+vocab = 248_320
+logits = alloc.(vocab)
+rq = alloc.(heads * 2 * dim); rw = alloc.(dim)
+blocks = (vocab + 255) / 256
+# Outputs per kernel
+outs = Array.new(2) do
+  { norm: alloc.(4 * 2048), ple: alloc.(4 * 2048), merge: alloc.(heads * dim),
+    values: alloc.(blocks), ids: alloc.(blocks), best: alloc.(1), token: alloc.(1), rope: alloc.(heads * dim) }
+end
+
+cases = lambda do |o|
+  [
+    [:norm, [0, x, nw, o[:norm], 2048, bits.(1e-6), 2048], 4],
+    [:ple, [27, key, query, value, o[:ple], 2048], 4],
+    [:merge, [13, partial, gates, o[:merge], dim, position, splits, 32, 0], heads * dim / 16],
+    [:argmax1, [11, logits, o[:values], o[:ids], vocab, 256, 0], blocks],
+    [:argmax2, [11, o[:values], o[:best], o[:token], blocks, blocks, o[:ids]], 1],
+    [:rope, [5, rq, rw, o[:rope], 2 * dim, dim, 64, position, bits.(1e-6), bits.(1e7)], heads]
+  ]
+end
+
+vk.open(top * 4, ARGV[0], profile_decode: true) do |ctx, arena|
+  code = File.binread(ARGV[1])
+  vk.check(vk.add_kernel(ctx, code, code.bytesize))
+  arena[x * 4, 4 * 2048 * 4] = floats.(4 * 2048, 3.0)
+  arena[nw * 4, 4 * 2048 * 4] = floats.(4 * 2048)
+  arena[rq * 4, heads * 2 * dim * 4] = floats.(heads * 2 * dim, 2.0)
+  arena[rw * 4, dim * 4] = floats.(dim)
+  arena[key * 4, 4 * 2048 * 4] = floats.(4 * 2048)
+  arena[query * 4, 4 * 2048 * 4] = floats.(4 * 2048)
+  arena[value * 4, 2048 * 4] = floats.(2048)
+  part = Array.new(heads * splits) do
+    floats.(dim) + [rng.rand * 8 - 4, rng.rand * 50 + 1].pack('e*')
+  end.join
+  arena[partial * 4, part.bytesize] = part
+  arena[gates * 4, heads * 2 * dim * 4] = floats.(heads * 2 * dim, 4.0)
+  arena[position * 4, 4] = [splits * 32 - 1].pack('L')
+  # Repeated maxima exercise the lowest-ID tie break.
+  l = Array.new(vocab) { (rng.rand * 20).round(1) }
+  arena[logits * 4, vocab * 4] = l.pack('e*')
+  vk.check(vk.upload(ctx))
+  reps = 20
+  reps.times do
+    2.times do |k|
+      cases.(outs[k]).each do |_, params, groups|
+        vk.record(ctx, k, params.pack('L*').ljust(64, "\0"), groups)
+      end
+    end
+  end
+  first = outs.flat_map(&:values).min
+  vk.output(ctx, first * 4, (top - first) * 4)
+  vk.check(vk.finish(ctx))
+  samples = []
+  runs.times do |r|
+    vk.check(vk.run(ctx))
+    buf = "\0" * (8 * 8192)
+    n = vk.last_times(ctx, buf, 8192)
+    samples << buf.unpack('d*').first(n) if r >= runs - 5
+  end
+  names = cases.(outs[0]).map(&:first)
+  med = ->(v) { s = v.sort; s[s.size / 2] * 1000 }
+  sizes = { norm: 4 * 2048, ple: 4 * 2048, merge: heads * dim, values: blocks, ids: blocks, best: 1, token: 1, rope: heads * dim }
+  same = sizes.all? { |k, n| arena[outs[0][k] * 4, n * 4] == arena[outs[1][k] * 4, n * 4] }
+  per = names.size
+  names.each_with_index do |name, i|
+    t = 2.times.map { |k| samples.flat_map { |s| s.each_slice(per).select.with_index { |_, j| j % 2 == k }.map { |c| c[i] } } }
+    printf "op %-8s base %6.2f us  new %6.2f us\n", name, med.(t[0]), med.(t[1])
+  end
+  expected = l.each_with_index.max_by { |v, i| [v, -i] }.last
+  token = arena[outs[1][:token] * 4, 4].unpack1('L')
+  puts same ? 'all outputs bit-identical' : 'MISMATCH'
+  puts "argmax #{token}, reference #{expected}"
+  exit(same && token == expected ? 0 : 1)
+end

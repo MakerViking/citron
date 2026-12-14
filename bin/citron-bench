@@ -109,7 +109,7 @@ parser = OptionParser.new do |o|
   o.on('--adaptive-window', 'Alias for --dflash2 adaptive') { options[:dflash2] = 'adaptive' }
   o.on('--prefill-batch N', '--batch N', Integer, 'Override the prompt batch width') { |v| options[:batch] = v }
   o.on('--label NAME', 'Save stdout as NAME.txt and stderr as NAME.log in build/iterate') { |v| options[:label] = v }
-  o.on('--vram', 'Sample the RX 7900 XTX board-wide VRAM counter during the run') { options[:vram] = true }
+  o.on('--vram', 'Sample the AMD GPU board-wide VRAM counter during the run') { options[:vram] = true }
   o.on('--expect FILE', 'Require generated output to match FILE byte for byte (requires --label)') { |v| options[:expect] = File.expand_path(v) }
   o.on('-h', '--help') { puts o; exit }
 end
@@ -156,7 +156,12 @@ prompt = case name
          end
 env = {}
 # llama.cpp comparison processes use their own Vulkan device selection.
-env['MESA_VK_DEVICE_SELECT'] = '1002:744c!' if %w[llama llama-dflash].include?(mode)
+# The AMD board with the most VRAM (an RX 7900 XTX upstream, an RX 6900 XT here).
+gpu_card = Dir.glob('/sys/class/drm/card*/device').select do |dir|
+  dir.match?(%r{/card[0-9]+/device$}) && File.file?("#{dir}/mem_info_vram_total") && File.read("#{dir}/vendor").strip == '0x1002'
+end.max_by { |dir| Integer(File.read("#{dir}/mem_info_vram_total")) }
+gpu_id = gpu_card && File.read("#{gpu_card}/device").strip.delete_prefix('0x')
+env['MESA_VK_DEVICE_SELECT'] = "1002:#{gpu_id || '744c'}!" if %w[llama llama-dflash].include?(mode)
 env['CITRON_FETCH_THREADS'] = options[:fetch_threads] if options[:fetch_threads]
 context_size = options.fetch(:context_size, frozen ? 65_536 : 262_144)
 temperature = options.fetch(:temperature, frozen ? 0 : 1)
@@ -271,12 +276,9 @@ files = [options[:model],prompt,options[:expect]]
 files << draft if draft
 files.compact.each { |f| abort "Missing file #{f}" unless File.file?(f) }
 if options[:vram]
-  card = Dir.glob('/sys/class/drm/card*/device/device').find do |path|
-    path.match?(%r{/card[0-9]+/device/device$}) && File.read(path).strip == '0x744c'
-  end
-  abort 'RX 7900 XTX VRAM counter unavailable' unless card
-  counter = File.join(File.dirname(card),'mem_info_vram_used')
-  total = Integer(File.read(File.join(File.dirname(card),'mem_info_vram_total')))
+  abort 'AMD GPU VRAM counter unavailable' unless gpu_card
+  counter = File.join(gpu_card,'mem_info_vram_used')
+  total = Integer(File.read(File.join(gpu_card,'mem_info_vram_total')))
   baseline = peak = Integer(File.read(counter))
   sampler = Thread.new do
     loop do
@@ -287,7 +289,7 @@ if options[:vram]
   at_exit do
     sampler.kill.join
     gib = 1024.0**3
-    warn 'RX 7900 XTX board VRAM, sampled every 50 ms: %.3f GiB baseline, %.3f GiB peak, %.3f GiB increase, %.3f GiB total' %
+    warn 'GPU board VRAM, sampled every 50 ms: %.3f GiB baseline, %.3f GiB peak, %.3f GiB increase, %.3f GiB total' %
       [baseline/gib,peak/gib,(peak-baseline)/gib,total/gib]
   end
 end

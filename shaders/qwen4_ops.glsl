@@ -422,19 +422,23 @@ void qwen4_op() {
 #endif
     if(p.op==34) { delta(); return; }
     if(p.op==33) {
+        // Prefill's DeltaNet coefficients, with qwen4_delta_scalar's (decode)
+        // and qwen4_delta_input's (verification) explicit `precise`
+        // arithmetic, so that the compiler cannot fuse them apart.
         uint q=p.a+(row%p.k)*128, k=q+p.k*128;
-        float qs=0, ks=0;
-        for(uint t=lane;t<128;t+=64) {
-            float x=readf(q+t), y=readf(k+t);
-            qs+=x*x; ks+=y*y;
-        }
-        float qscale=inversesqrt(sum64(qs)+uintBitsToFloat(p.l))*inversesqrt(128.0);
-        float kscale=inversesqrt(sum64(ks)+uintBitsToFloat(p.l));
+        float x0=readf(q+lane), x1=readf(q+lane+64), y0=readf(k+lane), y1=readf(k+lane+64);
+        precise float qs=fma(x1,x1,x0*x0), ks=fma(y1,y1,y0*y0);
+        precise float qbiased=sum64(qs)+uintBitsToFloat(p.l), kbiased=sum64(ks)+uintBitsToFloat(p.l);
+        float qscale=inversesqrt(qbiased)*inversesqrt(128.0);
+        float kscale=inversesqrt(kbiased);
         if(lane==0) {
             float a=readf(p.b+row)+readf(p.d+row);
+            const float LOG2E=1.4426950408889634, LN2=0.6931471805599453;
+            precise float softplus=fma(log2(1.0+exp(-abs(a))),LN2,max(a,0.0));
+            precise float exponent=(readf(p.e+row)*LOG2E)*softplus;
             put(p.g+4*row,qscale);
             put(p.g+4*row+1,kscale);
-            put(p.g+4*row+2,exp(readf(p.e+row)*(max(a,0.0)+log(1.0+exp(-abs(a))))));
+            put(p.g+4*row+2,exp2(exponent));
             put(p.g+4*row+3,sigmoid(readf(p.c+row)));
         }
         return;

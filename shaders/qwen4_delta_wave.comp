@@ -8,9 +8,12 @@ float readf(uint i) { return uintBitsToFloat(w[i]); }
 vec4 load4(uint i) { return vec4(readf(i),readf(i+16),readf(i+32),readf(i+48)); }
 
 // A half-wave owns a complete value channel. Fold the contributions 32 and
-// 16 lanes apart locally, in the same order as the scalar recurrence.
+// 16 lanes apart locally, in the same order as the scalar recurrence. The
+// sums are `precise` so that the compiler cannot fold them into the FMAs that
+// produce x (RADV does on RDNA2), which would break the bitwise match with
+// qwen4_delta_prompt.
 float reduce(vec4 x) {
-    float v=(x.x+x.z)+(x.y+x.w);
+    precise float v=(x.x+x.z)+(x.y+x.w);
     [[unroll]] for(uint step=8;step>0;step>>=1) v+=subgroupShuffleXor(v,step);
     return v;
 }

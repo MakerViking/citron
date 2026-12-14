@@ -38,6 +38,9 @@ vk.open(words*4,shader.call('qwen4_sparse_qk')) do |ctx,arena|
   arena[last*4,tokens*4] = Array.new(tokens,length-1).pack('L*')
   # Neighbouring tokens select mostly the same pools (CHURN: fraction replaced per token).
   churn = Float(ENV.fetch('CHURN','0.02'))
+  if churn >= 1.0
+    tokens.times { |t| arena[(selected+t*sel_stride)*4,sel_stride*4] = (0...pools).to_a.sample(sel_stride,random:rng).sort.pack('L*') }
+  else
   current = (0...pools).to_a.sample(sel_stride,random:rng)
   tokens.times do |t|
     (sel_stride*churn).round.times { current[rng.rand(sel_stride)] = rng.rand(pools) }
@@ -47,6 +50,9 @@ vk.open(words*4,shader.call('qwen4_sparse_qk')) do |ctx,arena|
     current << ((current.max+1) % pools) while current.size < sel_stride
     arena[(selected+t*sel_stride)*4,sel_stride*4] = current.sort.pack('L*')
   end
+  end
+  # Run from device-local memory like the model; the mapped arena is host memory.
+  vk.check(vk.upload(ctx))
   grid = ->(id,args,x,y,z) { vk.record_grid(ctx,id,args.pack('L*').ljust(64,"\0"),x,y,z) }
   reps = Integer(ENV.fetch('REPS','10'))
   reps.times do

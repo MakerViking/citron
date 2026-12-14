@@ -24,13 +24,14 @@ layout(push_constant) uniform Params { uint q,k,v,result,last,selected,gate,head
 #include "qwen4_kv.glsl"
 
 const uint TILE=32;
-// Query codes during the tile loop, [head*8+block]*4: hi codes (two uvec4),
-// then lo codes (two uvec4). Afterwards the stream partial sums. Keeping LDS
-// under 16 KiB allows eight workgroups per WGP.
+// First the query codes, [head*8+block]*4: hi codes (two uvec4), then lo
+// codes (two uvec4). Then the key codes of the current tile, [position*8+
+// block]*2. Last the partial sums of the four P.V streams. Keeping LDS under
+// 16 KiB allows eight workgroups per WGP.
 shared uvec4 shm[512];
-shared float qscale[64];
-// Value scales alternate between two tiles: P.V of one tile can overlap
-// Q.K of the next.
+shared float qscale[64], kscale[TILE][8];
+// Value scales alternate between two tiles: the next tile's are stored
+// while P.V may still read the current ones.
 shared float scores[8][TILE], vscale[2][TILE][8];
 shared vec4 prob[TILE][2], corr[2];
 shared float maxima[8], denoms[8];
@@ -72,67 +73,83 @@ void main() {
         shm[(h*8+b)*4+2+word/4][word%4+1]=lo[1];
         if(s==0) qscale[h*8+b]=peak*(1.0/(127.0*254.0));
     }
-    uint qb=tid%8, qp=tid/8;   // Q.K: key block and tile position
+    // Q.K: lane qb owns key block qb of positions qg*4..qg*4+3 for the head
+    // pair qh. Loader: lane (lp,lb) fetches block lb of tile position lp.
+    uint qb=tid%8, qh=(tid/8)%4, qg=tid/32;
+    uint lb=tid%8, lp=tid/8;
     uint sh=tid/32, sp=tid%32; // softmax: head and tile position
     uint cw=tid%64, st=tid/64; // P.V: code word (four channels) and position stream
+    barrier();
+    uvec4 q[2][4];
+    float qs[2];
+    [[unroll]] for(uint j=0;j<2;j++) {
+        uint hb=(qh*2+j)*8+qb;
+        [[unroll]] for(uint i=0;i<4;i++) q[j][i]=shm[hb*4+i];
+        qs[j]=qscale[hb];
+    }
     float run_max=-1.0/0.0, run_den=0.0;
     vec4 acc[8];
     [[unroll]] for(uint h=0;h<8;h++) acc[h]=vec4(0.0);
-    barrier();
-    // Keys of the first tile; later tiles are fetched one tile ahead.
-    uvec4 k0,k1;
-    uint kscale, vscale_word;
+    uvec4 load0, load1;
+    uint load_ks, load_vs;
     {
-        uint pos=min(begin+qp,end);
-        uint row=pools[pos/4-first_pool]+(pos%4)*row_words, at=p.k+row;
-        k0=uvec4(private_words[at+qb*8],private_words[at+qb*8+1],private_words[at+qb*8+2],private_words[at+qb*8+3]);
-        k1=uvec4(private_words[at+qb*8+4],private_words[at+qb*8+5],private_words[at+qb*8+6],private_words[at+qb*8+7]);
-        kscale=private_words[at+Q8_SCALE_OFFSET+qb/2];
-        vscale_word=private_words[p.v+row+Q8_SCALE_OFFSET+qb/2];
+        uint pos=min(begin+lp,end);
+        uint row=pools[pos/4-first_pool]+(pos%4)*row_words, at=p.k+row+lb*8;
+        load0=uvec4(private_words[at],private_words[at+1],private_words[at+2],private_words[at+3]);
+        load1=uvec4(private_words[at+4],private_words[at+5],private_words[at+6],private_words[at+7]);
+        load_ks=private_words[p.k+row+Q8_SCALE_OFFSET+lb/2];
+        load_vs=private_words[p.v+row+Q8_SCALE_OFFSET+lb/2];
     }
-    // Value codes for P.V, eight positions per stream, also one tile ahead.
-    uint codes[8];
-    [[unroll]] for(uint i=0;i<8;i++) {
-        uint pos=min(begin+st*8+i,end);
-        codes[i]=private_words[p.v+pools[pos/4-first_pool]+(pos%4)*row_words+cw];
-    }
+    barrier();
+    shm[(lp*8+lb)*2]=load0;
+    shm[(lp*8+lb)*2+1]=load1;
+    kscale[lp][lb]=unpackHalf2x16(load_ks>>(16*(lb%2))).x;
+    vscale[(begin/TILE)%2][lp][lb]=unpackHalf2x16(load_vs>>(16*(lb%2))).x;
+    barrier();
     for(uint start=begin;start<=end;start+=TILE) {
-        uint next_codes[8];
-        if(start+TILE<=end) {
-            [[unroll]] for(uint i=0;i<8;i++) {
-                uint pos=min(start+TILE+st*8+i,end);
-                next_codes[i]=private_words[p.v+pools[pos/4-first_pool]+(pos%4)*row_words+cw];
-            }
+        uint next=start+TILE;
+        // Value codes for this tile's P.V, eight positions per stream.
+        uint codes[8];
+        [[unroll]] for(uint i=0;i<8;i++) {
+            uint pos=min(start+st*8+i,end);
+            codes[i]=private_words[p.v+pools[pos/4-first_pool]+(pos%4)*row_words+cw];
+        }
+        if(next<=end) {
+            uint pos=min(next+lp,end);
+            uint row=pools[pos/4-first_pool]+(pos%4)*row_words, at=p.k+row+lb*8;
+            load0=uvec4(private_words[at],private_words[at+1],private_words[at+2],private_words[at+3]);
+            load1=uvec4(private_words[at+4],private_words[at+5],private_words[at+6],private_words[at+7]);
+            load_ks=private_words[p.k+row+Q8_SCALE_OFFSET+lb/2];
+            load_vs=private_words[p.v+row+Q8_SCALE_OFFSET+lb/2];
         }
         {
-            float ks=unpackHalf2x16(kscale>>(16*(qb%2))).x;
-            vscale[(start/TILE)%2][qp][qb]=unpackHalf2x16(vscale_word>>(16*(qb%2))).x;
+            float dots[8];
+            [[unroll]] for(uint i=0;i<4;i++) {
+                uint pos=qg*4+i;
+                uvec4 k0=shm[(pos*8+qb)*2], k1=shm[(pos*8+qb)*2+1];
+                float ks=kscale[pos][qb];
+                [[unroll]] for(uint j=0;j<2;j++) {
+                    int hd=0, ld=0;
+                    hd+=dotPacked4x8EXT(int(k0.x),int(q[j][0].x)); hd+=dotPacked4x8EXT(int(k0.y),int(q[j][0].y));
+                    hd+=dotPacked4x8EXT(int(k0.z),int(q[j][0].z)); hd+=dotPacked4x8EXT(int(k0.w),int(q[j][0].w));
+                    hd+=dotPacked4x8EXT(int(k1.x),int(q[j][1].x)); hd+=dotPacked4x8EXT(int(k1.y),int(q[j][1].y));
+                    hd+=dotPacked4x8EXT(int(k1.z),int(q[j][1].z)); hd+=dotPacked4x8EXT(int(k1.w),int(q[j][1].w));
+                    ld+=dotPacked4x8EXT(int(k0.x),int(q[j][2].x)); ld+=dotPacked4x8EXT(int(k0.y),int(q[j][2].y));
+                    ld+=dotPacked4x8EXT(int(k0.z),int(q[j][2].z)); ld+=dotPacked4x8EXT(int(k0.w),int(q[j][2].w));
+                    ld+=dotPacked4x8EXT(int(k1.x),int(q[j][3].x)); ld+=dotPacked4x8EXT(int(k1.y),int(q[j][3].y));
+                    ld+=dotPacked4x8EXT(int(k1.z),int(q[j][3].z)); ld+=dotPacked4x8EXT(int(k1.w),int(q[j][3].w));
+                    dots[j*4+i]=float((hd<<8)-(hd<<1)+ld)*(qs[j]*ks);
+                }
+            }
+            // Sum the eight key blocks. Lane qb keeps head qh*2+qb/4 at
+            // position qg*4+qb%4.
             float mine=0.0;
-            [[unroll]] for(uint h=0;h<8;h++) {
-                uvec4 a0=shm[(h*8+qb)*4+0], a1=shm[(h*8+qb)*4+1], b0=shm[(h*8+qb)*4+2], b1=shm[(h*8+qb)*4+3];
-                int hd=0, ld=0;
-                hd+=dotPacked4x8EXT(int(k0.x),int(a0.x)); hd+=dotPacked4x8EXT(int(k0.y),int(a0.y));
-                hd+=dotPacked4x8EXT(int(k0.z),int(a0.z)); hd+=dotPacked4x8EXT(int(k0.w),int(a0.w));
-                hd+=dotPacked4x8EXT(int(k1.x),int(a1.x)); hd+=dotPacked4x8EXT(int(k1.y),int(a1.y));
-                hd+=dotPacked4x8EXT(int(k1.z),int(a1.z)); hd+=dotPacked4x8EXT(int(k1.w),int(a1.w));
-                ld+=dotPacked4x8EXT(int(k0.x),int(b0.x)); ld+=dotPacked4x8EXT(int(k0.y),int(b0.y));
-                ld+=dotPacked4x8EXT(int(k0.z),int(b0.z)); ld+=dotPacked4x8EXT(int(k0.w),int(b0.w));
-                ld+=dotPacked4x8EXT(int(k1.x),int(b1.x)); ld+=dotPacked4x8EXT(int(k1.y),int(b1.y));
-                ld+=dotPacked4x8EXT(int(k1.z),int(b1.z)); ld+=dotPacked4x8EXT(int(k1.w),int(b1.w));
-                float dot=subgroupClusteredAdd(float(hd*254+ld)*(qscale[h*8+qb]*ks),8);
-                mine=qb==h ? dot : mine;
+            [[unroll]] for(uint e=0;e<8;e++) {
+                float sum=subgroupClusteredAdd(dots[e],8);
+                mine=qb==e ? sum : mine;
             }
-            scores[qb][qp]=start+qp<=end ? mine*(1.0/16.0) : -1.0/0.0;
-            // Prefetch the next tile's keys.
-            uint next=start+TILE;
-            if(next<=end) {
-                uint pos=min(next+qp,end);
-                uint row=pools[pos/4-first_pool]+(pos%4)*row_words, at=p.k+row;
-                k0=uvec4(private_words[at+qb*8],private_words[at+qb*8+1],private_words[at+qb*8+2],private_words[at+qb*8+3]);
-                k1=uvec4(private_words[at+qb*8+4],private_words[at+qb*8+5],private_words[at+qb*8+6],private_words[at+qb*8+7]);
-                kscale=private_words[at+Q8_SCALE_OFFSET+qb/2];
-                vscale_word=private_words[p.v+row+Q8_SCALE_OFFSET+qb/2];
-            }
+            uint pos=qg*4+qb%4;
+            scores[qh*2+qb/4][pos]=start+pos<=end ? mine*(1.0/16.0) : -1.0/0.0;
         }
         barrier();
         {
@@ -143,6 +160,14 @@ void main() {
             run_max=peak;
             prob[sp][sh/4][sh%4]=weight;
             if(sp==0) corr[sh/4][sh%4]=alpha;
+            // Every lane finished Q.K, so the next tile's keys can replace
+            // this tile's.
+            if(next<=end) {
+                shm[(lp*8+lb)*2]=load0;
+                shm[(lp*8+lb)*2+1]=load1;
+                kscale[lp][lb]=unpackHalf2x16(load_ks>>(16*(lb%2))).x;
+                vscale[(next/TILE)%2][lp][lb]=unpackHalf2x16(load_vs>>(16*(lb%2))).x;
+            }
         }
         barrier();
         {
@@ -159,7 +184,6 @@ void main() {
                 [[unroll]] for(uint h=0;h<4;h++) { acc[h]+=p0[h]*v; acc[h+4]+=p1[h]*v; }
             }
         }
-        codes=next_codes;
     }
     if(sp==0) { maxima[sh]=run_max; denoms[sh]=run_den; }
     // Sum the four position streams, two heads at a time.

@@ -1,85 +1,160 @@
 #!/usr/bin/env ruby
 # Static check, no GPU work: do two packed temporaries that are live at the
-# same time in the scalar decode sequence share memory?
+# same time in one of the GPU schedules that use them share memory?
 #
-# Placement packs temporaries (batch >= 64) by their lifetimes in the generic
-# op sequence. Decode then replaces runs of ops by row units' fused
-# dispatches. The check builds every group twice: once as placed, once with
-# placement skipped (unique virtual addresses, same construction otherwise).
-# It derives lifetimes from the virtual decode sequence, treating an
-# independent dispatch as concurrent with the next one, and reports every pair
-# of temporaries that are live together there but overlap once placed.
+# Placement packs temporaries (batch >= 64) by their lifetimes. The same
+# temporaries serve several schedules, each in its own order:
+#   decode    the scalar sequence, where row units fuse runs of generic ops
+#   prefill   the full-width prompt schedule, in generic op order
+#   tailN     a prompt tail of N rows (completion graphs; N <= 8 runs row units)
+#   verifyN   a verification width (verifier graphs, N = 2..8, row units)
+# The check builds every group twice: once as placed, once with placement
+# skipped (unique virtual addresses, same construction otherwise). It derives
+# each schedule's lifetimes from the virtual build's actual dispatches, not
+# from the placement's own model: a prompt dispatch touches its sixteen
+# parameter words and, for per-token ops, the arguments behind its parameter
+# rows. An independent dispatch runs concurrently with the next one, inputs
+# are live from the start and outputs until the end. It reports every pair of
+# temporaries that are live together in a schedule but overlap once placed.
 #
-# Usage: check-temporary-aliasing MODEL.gguf [BATCHES] [CONTEXT]
-#   BATCHES: comma-separated (default 64,256,512,768,1024)
+# Usage: check-temporary-aliasing MODEL.gguf [BATCHES] [CONTEXT] [PROMPT_TOKENS] [GRAPHS]
+#   BATCHES:       comma-separated (default 64,256,512,768,1024)
+#   PROMPT_TOKENS: comma-separated prompt lengths that select the tail
+#                  widths (default 2,136: tails of 2, 8, 32 and 128 rows)
+#   GRAPHS:        completion, verifier or both (default both)
 require_relative '../lib/citron/generation'
 
-abort "usage: #{$0} MODEL.gguf [BATCHES] [CONTEXT]" unless ARGV.size.between?(1,3)
+abort "usage: #{$0} MODEL.gguf [BATCHES] [CONTEXT] [PROMPT_TOKENS] [GRAPHS]" unless ARGV.size.between?(1,5)
 path = ARGV[0]
 batches = (ARGV[1] || '64,256,512,768,1024').split(',').map { |b| Integer(b) }
 capacity = Integer(ARGV[2] || 8192)
+prompt_tokens = (ARGV[3] || '2,136').split(',').map { |t| Integer(t) }
+kinds = { 'completion' => %w[completion], 'verifier' => %w[verifier], 'both' => %w[completion verifier] }.fetch(ARGV[4] || 'both')
 
 module Citron
   class Graph
     class << self; attr_accessor :skip_placement; end
     alias_method :checked_place_temporaries, :place_temporaries
     def place_temporaries = Graph.skip_placement ? nil : checked_place_temporaries
-    def check_view = [@temporary, @resolve, @strides, @dispatches, @next_temporary]
+    def check_view
+      schedules = { 'decode' => @dispatches.map { |_,_,args,independent| [args,independent] } }
+      prompt = lambda do |ops|
+        ops.map { |op| [op[1].unpack('L16') + (@check_rows || {}).fetch(op,[]), op[4]] }
+      end
+      schedules['prefill'] = prompt.call(@prompt_dispatches) if @prompt_dispatches
+      @tails&.each_value { |width,_,_,ops| schedules["tail#{width}"] = prompt.call(ops) }
+      @verify&.each { |width,(_,_,ops)| schedules["verify#{width}"] = prompt.call(ops) }
+      outputs = [@output]
+      outputs << @tap if instance_variable_defined?(:@tap) && @tap
+      { temporary: @temporary, resolve: @resolve, strides: @strides, next_temporary: @next_temporary,
+        schedules: schedules, inputs: [@input,*extra_inputs.map(&:first)], outputs: outputs }
+    end
   end
 
-  module CheckLayers
-    def initialize(model, layers, capacity, **options)
-      @check_args = [layers, options]
+  # Record the arguments behind each per-token prompt dispatch's parameter rows.
+  module RecordPromptRows
+    private
+
+    def prompt_op(kernel, groups, args, first, count)
+      dispatches = @prompt_dispatches
+      n = dispatches.size
       super
+      ((@check_rows ||= {}.compare_by_identity)[dispatches.last] = args.dup) if dispatches.size == n+1
     end
+  end
+  Graph.prepend(RecordPromptRows)
+
+  # Construction arguments of the outermost constructor.
+  [Qwen4PromptGraph,Qwen4VerifierGraph].each do |klass|
+    klass.prepend(Module.new do
+      def initialize(model, layers, capacity, **options)
+        @check_args ||= [layers, options]
+        super
+      end
+    end)
+  end
+  class Qwen4PromptGraph
     attr_reader :check_args
   end
-  Qwen4PromptGraph.prepend(CheckLayers)
 end
 
 model = Citron::GGUF.new(path)
 layers = model.metadata.fetch('qwen4exp.block_count')-model.metadata.fetch('qwen4exp.nextn_predict_layers')
+temp_base = Citron::Graph::TEMP_BASE
+
+# Pairs of temporaries live in the same phase whose placed ranges overlap.
+def conflicts(spans, location, temporary)
+  found = []
+  active = []
+  spans.sort_by { |_,(first,_)| first }.each do |a,(first,last)|
+    active.reject! { |_,(_,l)| l < first }
+    pa, sa = location.fetch(a), temporary.fetch(a)
+    active.each do |b,_|
+      pb = location.fetch(b)
+      found << [a,b] unless pa+sa <= pb || pb+temporary.fetch(b) <= pa
+    end
+    active << [a,[first,last]]
+  end
+  found
+end
+
 failed = false
 batches.each do |batch|
-  Citron::Graph.skip_placement = false
-  placed = Citron::Qwen4CompletionGraph.groups(model,0...layers,capacity,batch,prompt_tokens:2,prompt_cache_layer:layers-1)
-  Citron::Graph.skip_placement = true
-  virtual = placed.map do |g|
-    group_layers, options = g.check_args
-    Citron::Qwen4CompletionGraph.new(model,group_layers,capacity,**options)
-  end
-  Citron::Graph.skip_placement = false
-  conflicts = 0
-  placed.zip(virtual).each_with_index do |(p,v),group|
-    temporary, resolve, strides, placed_ops, _ = p.check_view
-    next if temporary.empty?
-    _, _, _, ops, next_temporary = v.check_view
-    raise "group #{group}: decode sequences differ" unless ops.size == placed_ops.size
-    addrs = temporary.keys.sort
-    ends = addrs.map { |a| a+temporary.fetch(a) }
-    owner = ->(w) { addrs[ends.bsearch_index { |e| w < e }] if w >= Citron::Graph::TEMP_BASE && w < next_temporary }
-    location = temporary.keys.to_h { |a| [a, (resolve.call(a) rescue nil)] }
-    phase = 0
-    spans = {}
-    ops.each do |_,_,args,independent|
-      args.each do |w|
-        next unless (a = owner.call(w)) && location[a]
-        (spans[a] ||= [phase,phase])[1] = phase
+  prompt_tokens.each do |tokens|
+    kinds.each do |kind|
+      next if kind == 'verifier' && batch < 8
+      klass = kind == 'verifier' ? Citron::Qwen4VerifierGraph : Citron::Qwen4CompletionGraph
+      Citron::Graph.skip_placement = false
+      placed = klass.groups(model,0...layers,capacity,batch,prompt_tokens:tokens,prompt_cache_layer:layers-1)
+      Citron::Graph.skip_placement = true
+      virtual = placed.map do |g|
+        group_layers, options = g.check_args
+        g.class.new(model,group_layers,capacity,**options)
       end
-      phase += 1 unless independent
-    end
-    spans.keys.combination(2) do |a,b|
-      (fa,la),(fb,lb) = spans[a],spans[b]
-      next if la < fb || lb < fa
-      pa, pb = location[a], location[b]
-      next if pa+temporary[a] <= pb || pb+temporary[b] <= pa
-      row0 = !(pa+strides[a] <= pb || pb+strides[b] <= pa)
-      puts "batch #{batch} group #{group}: temporary +#{a-Citron::Graph::TEMP_BASE} (decode phases #{fa}..#{la}, words #{pa}+#{temporary[a]}) " \
-           "overlaps +#{b-Citron::Graph::TEMP_BASE} (phases #{fb}..#{lb}, words #{pb}+#{temporary[b]})#{row0 ? ', decode row 0 included' : ''}"
-      conflicts += 1
+      Citron::Graph.skip_placement = false
+      counts = Hash.new(0)
+      placed.zip(virtual).each_with_index do |(p,v),group|
+        pv, vv = p.check_view, v.check_view
+        temporary, resolve = pv[:temporary], pv[:resolve]
+        next if temporary.empty?
+        raise "group #{group}: temporaries differ" unless temporary == vv[:temporary]
+        raise "group #{group}: schedules differ" unless pv[:schedules].transform_values(&:size) == vv[:schedules].transform_values(&:size)
+        addrs = temporary.keys.sort
+        ends = addrs.map { |a| a+temporary.fetch(a) }
+        next_temporary = vv[:next_temporary]
+        owner = ->(w) { addrs[ends.bsearch_index { |e| w < e }] if w >= temp_base && w < next_temporary }
+        location = temporary.keys.to_h { |a| [a, resolve.call(a)] }
+        stride = pv[:strides]
+        vv[:schedules].each do |name,ops|
+          spans = {}
+          phase = 0
+          ops.each do |operands,independent|
+            operands.each do |w|
+              next unless (a = owner.call(w))
+              (spans[a] ||= [phase,phase])[1] = phase
+            end
+            phase += 1 unless independent
+          end
+          vv[:inputs].each { |a| spans[a][0] = 0 if spans.key?(a) }
+          vv[:outputs].each { |a| spans[a][1] = phase if spans.key?(a) }
+          counts[name] += 0
+          conflicts(spans, location, temporary).each do |a,b|
+            (fa,la),(fb,lb) = spans[a],spans[b]
+            pa, pb = location[a], location[b]
+            row0 = !(pa+stride[a] <= pb || pb+stride[b] <= pa)
+            puts "batch #{batch} tokens #{tokens} #{kind} group #{group} #{name}: temporary +#{a-temp_base} " \
+                 "(phases #{fa}..#{la}, words #{pa}+#{temporary[a]}) overlaps +#{b-temp_base} " \
+                 "(phases #{fb}..#{lb}, words #{pb}+#{temporary[b]})#{row0 ? ', row 0 included' : ''}"
+            counts[name] += 1
+          end
+        end
+      end
+      total = counts.values.sum
+      detail = counts.empty? ? 'no packed temporaries' : counts.map { |n,c| "#{n} #{c}" }.join(', ')
+      puts "batch #{batch} tokens #{tokens} #{kind}: #{total} conflicts (#{detail})"
+      $stdout.flush
+      failed ||= total.positive?
     end
   end
-  puts "batch #{batch}: #{conflicts} conflicts"
-  failed ||= conflicts.positive?
 end
 exit(failed ? 1 : 0)

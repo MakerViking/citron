@@ -94,6 +94,8 @@ module Citron
       super
     end
 
+    def live_outputs = [*super,@tap].compact
+
     def relocate_extra_inputs(resolve)
       super
       if @tap

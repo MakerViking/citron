@@ -80,6 +80,7 @@ module Citron
         end
       end
       reserve(@prompt_params.bytesize / 4)
+      (@prompt_schedules ||= []) << @prompt_dispatches unless @temporary.empty?
     end
 
     def schedule_prompt_attention(groups, args, heads, merge)
@@ -158,6 +159,7 @@ module Citron
         schedule = [start,serial ? count : 0].pack('L2').ljust(64,"\0")
         shader = prompt_kernel(prompt_shader(kernel)+'_strided')
         @prompt_dispatches << [shader,schedule,groups,serial ? 1 : count]
+        prompt_operands(args)
         return
       end
       # Verification widths can read the same prefix of immutable token rows.
@@ -176,6 +178,7 @@ module Citron
       serial = kernel.zero? && serial_op?(args.first)
       schedule = [start, serial ? count : 0].pack('L2').ljust(64, "\0")
       @prompt_dispatches << [prompt_kernel(prompt_shader(kernel)), schedule, groups, serial ? 1 : count]
+      prompt_operands(args)
       return if reused
       (first...first+count).each do |token|
         params = args.dup
@@ -189,30 +192,84 @@ module Citron
       end
     end
 
+    # The last prompt dispatch reads its operands from per-token parameter
+    # rows built from these arguments rather than from its own parameters.
+    def prompt_operands(args)
+      return if @temporary.empty?
+      (@prompt_operands ||= {}.compare_by_identity)[@prompt_dispatches.last] = args
+    end
+
+    # Temporaries a prompt dispatch may access: its parameters and the
+    # arguments behind its parameter rows.
+    def dispatch_operands(op) = op[1].unpack('L16') + @prompt_operands&.[](op).to_a
+
     def temporary_operands(_kernel, args) = args
 
-    # Lifetimes come from the generic op sequence. A subclass that later fuses
-    # a run of those ops into fewer dispatches widens them here.
-    def extend_fused_spans(_spans, _owner); end
+    # Placement orders temporaries by their lifetimes in the generic op
+    # sequence. The GPU runs them in other orders, though: prompt schedules
+    # fuse ops (one dispatch may read an operand of one generic op and write
+    # the result of a later one) or alternate them over slots of rows, and
+    # decode and short widths run row units. Every schedule that uses the
+    # temporaries is also given as [operands, independent] per dispatch. Two
+    # temporaries may share memory only if their lifetimes are disjoint in
+    # the generic sequence and in each of these schedules.
+    def dispatch_schedules
+      @prompt_schedules.to_a.map { |ops| ops.map { |op| [dispatch_operands(op),op[4]] } }
+    end
 
-    def pack_temporaries(spans, base)
-      locations = {}
-      stop = base
-      active = []
-      spans.sort_by { |_,r| r.first }.each do |addr,(first,last)|
-        active.reject! { |x| x[2] < first }
-        start = base
-        size = @temporary.fetch(addr)
-        active.each do |used, length, _|
-          break if start+size <= used
-          start = [start,used+length].max
+    # Host-written inputs are live from the start of every schedule, and the
+    # caller reads the results after it.
+    def live_inputs = [@input, *extra_inputs.map(&:first)]
+    def live_outputs = [@output]
+
+    # Lifetimes over barrier phases. An independent dispatch has no barrier of
+    # its own and runs concurrently with the next one.
+    def phase_spans(schedule, owner)
+      spans = {}
+      phase = 0
+      schedule.each do |operands, independent|
+        operands.each do |word|
+          next unless (addr = owner.call(word))
+          (spans[addr] ||= [phase,phase])[1] = phase
         end
-        active << [start,size,last]
-        active.sort_by!(&:first)
+        phase += 1 unless independent
+      end
+      live_inputs.each { |addr| spans[addr][0] = 0 if spans.key?(addr) }
+      live_outputs.each { |addr| spans[addr][1] = phase if spans.key?(addr) }
+      spans
+    end
+
+    # Whether two temporaries are live at the same time in any schedule.
+    def interfere?(a, b, spans)
+      [spans,*@schedule_spans].any? do |s|
+        (x = s[a]) && (y = s[b]) && x[0] <= y[1] && y[0] <= x[1]
+      end
+    end
+
+    # First fit in the given order: each temporary takes the lowest offset
+    # from base that no interfering, already placed temporary occupies.
+    def first_fit(order, spans, base)
+      locations = {}
+      regions = []
+      stop = base
+      order.each do |addr|
+        size = @temporary.fetch(addr)
+        start = base
+        regions.each do |offset,limit,other|
+          next unless interfere?(addr, other, spans)
+          break if start+size <= offset
+          start = [start,limit].max
+        end
+        finish = start+size
+        regions.insert(regions.bsearch_index { |r| r.first >= start } || regions.size,[start,finish,addr])
         locations[addr] = start
-        stop = [stop,start+size].max
+        stop = [stop,finish].max
       end
       [locations,stop]
+    end
+
+    def pack_temporaries(spans, base)
+      first_fit(spans.sort_by { |_,r| r.first }.map(&:first), spans, base)
     end
 
     def place_temporaries
@@ -234,10 +291,12 @@ module Citron
           spans[combined] = [index,index+1] if @temporary.key?(combined)
         end
       end
-      extend_fused_spans(spans, owner)
       # Inputs are populated before replay and the caller reads the result afterwards.
       spans.fetch(@input)[0] = 0 if spans.key?(@input)
       spans.fetch(@output)[1] = @dispatches.size if spans.key?(@output)
+      @schedule_spans = dispatch_schedules.map { |schedule| phase_spans(schedule, owner) }
+      # A temporary that the generic sequence never touches stays live throughout.
+      @schedule_spans.each { |s| s.each_key { |addr| spans[addr] ||= [0,@dispatches.size] } }
       locations = {}
       pinned_temporaries.uniq.each do |addr|
         locations[addr] = reserve(@temporary.fetch(addr)) if @temporary.key?(addr)
@@ -260,6 +319,7 @@ module Citron
       @prompt_dispatches.each { |op| op[1] = op[1].unpack('L*').map(&resolve).pack('L*') }
       @prompt_params = @prompt_params.unpack('L*').map(&resolve).pack('L*')
       relocate_extra_schedules(resolve)
+      @schedule_spans = @prompt_operands = @prompt_schedules = nil
     end
   end
 end

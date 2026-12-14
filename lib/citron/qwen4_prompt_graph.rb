@@ -182,24 +182,10 @@ module Citron
     end
 
     def pack_temporaries(spans, base)
-      locations = {}
-      regions = []
       private_end = base
       base = (1 << 30) + @scratch_prefix.values.sum(&:last) if @shared_scratch
-      stop = base
-      spans.sort_by { |addr,(first,_)| [-@temporary.fetch(addr),first] }.each do |addr,(first,last)|
-        size = @temporary.fetch(addr)
-        start = base
-        regions.each do |offset,limit,from,to|
-          next if last < from || first > to
-          break if start+size <= offset
-          start = [start,limit].max
-        end
-        finish = start+size
-        regions.insert(regions.bsearch_index { |r| r.first >= start } || regions.size,[start,finish,first,last])
-        locations[addr] = start
-        stop = [stop,finish].max
-      end
+      order = spans.sort_by { |addr,(first,_)| [-@temporary.fetch(addr),first] }.map(&:first)
+      locations,stop = first_fit(order, spans, base)
       if @shared_scratch
         @scratch_bytes = (stop-(1 << 30))*4
         raise RangeError, 'scratch exceeds the storage buffer limit' if @scratch_bytes > 0xffff_ffff

@@ -1,0 +1,167 @@
+#!/usr/bin/env ruby
+# Differential check of the RDNA2 dense prompt projections against the
+# packed-dot kernels Qwen4#schedule_projection otherwise issues
+# (qwen4_panel{1,2,4}_prompt, qwen4_projection_prompt) on real checkpoint
+# weights, with and without the inverse-norm scale and residual. Every output
+# word must match. Also times both kernels (median of the repeats).
+#   diagnostics/check-dense-prefill MODEL.gguf [tokens] [repeats]
+# By default the candidates are the Qwen4::BUTTERFLY_PANELS kernels the
+# graph schedules without matrix cores. CANDIDATE_SPV (with CANDIDATE_BM rows and CANDIDATE_BN tokens per
+# workgroup, CANDIDATE_WAVE32=0/1, CANDIDATE_GEMM=1 for qwen4_gemm_dot4's
+# specialization and fused-row layout) tests any other build on every case.
+require_relative '../lib/citron/qwen4'
+
+abort "usage: #{$0} MODEL.gguf [tokens] [repeats]" unless ARGV.size.between?(1,3)
+model = Citron::GGUF.new(ARGV[0])
+tokens = Integer(ARGV[1] || 1024)
+repeats = Integer(ARGV[2] || 5)
+build = File.expand_path('../build', __dir__)
+override = ENV['CANDIDATE_SPV']
+candidate_gemm = ENV['CANDIDATE_GEMM'] == '1'
+only = ENV['ONLY']&.split(',')
+vk = Citron::Compute
+weights = Citron::Weights
+tables = File.binread(File.join(build, 'iq-tables.bin'))
+rng = Random.new(7)
+
+def tensor(model, name) = model.tensors.fetch(name)
+
+# [label, first tensor, second tensor or nil]
+cases = []
+pick = lambda do |suffix, type, &extra|
+  t = model.tensors.values.find { |v| v.name.end_with?(suffix) && v.type == type && (!extra || extra.call(v)) }
+  t
+end
+%w[IQ4_XS Q4_K Q5_K].each { |ty| (t = pick.('attn_qkv_gate.weight', ty)) && cases << ["qkv_gate #{ty}", t, nil] }
+%w[IQ4_XS Q4_K Q5_K].each { |ty| (t = pick.('attn_q.weight', ty)) && cases << ["attn_q #{ty}", t, nil] }
+%w[IQ4_XS Q4_K Q5_K Q6_K].each { |ty| (t = pick.('ssm_out.weight', ty)) && cases << ["ssm_out #{ty}", t, nil] }
+%w[Q4_K Q5_K Q6_K].each { |ty| (t = pick.('attn_output.weight', ty)) && cases << ["attn_output #{ty}", t, nil] }
+if (g = model.tensors['blk.0.ffn_gate_shexp.weight']) && (u = model.tensors['blk.0.ffn_up_shexp.weight'])
+  cases << ["shexp gate+up #{g.type}", g, u]
+end
+(t = model.tensors['blk.0.ffn_down_shexp.weight']) && cases << ["shexp down #{t.type}", t, nil]
+(t = model.tensors['blk.0.hc_attn_up.weight']) && cases << ["hc_attn_up #{t.type}", t, nil]
+(t = model.tensors['blk.0.hc_attn_down_inject.weight']) && cases << ["hc_down_inject #{t.type}", t, nil]
+cases.select! { |label,*| only.any? { |o| label.include?(o) } } if only
+
+failures = 0
+File.open(model.path, 'rb') do |io|
+  cases.each do |label, first_t, second_t|
+    cols, rows = first_t.dims
+    blocks = cols / 32
+    first = Citron::Qwen4::TILES.fetch(first_t.type).first
+    second = second_t ? Citron::Qwen4::TILES.fetch(second_t.type).first : 0
+    first |= 1024 if cols == 256 && rows % 16 == 0
+    first |= 512 if cols == 512 && rows % 8 == 0
+    # The reference dispatch exactly as Qwen4#schedule_projection issues it.
+    groups = (first & 1024) != 0 ? rows/16 : (first & 512) != 0 ? rows/8 : rows/4
+    panel = case cols
+            when 256 then [1,2,32] if (first & 1024) != 0
+            when 512 then [1,2,32] if (first & 512) != 0
+            when 2048 then [2,4,64]
+            when 4096 then [4,2,64]
+            end
+    panel = nil if rows < 512
+    if panel
+      shader, ref_grid = "qwen4_panel#{panel[0]}_prompt", [(groups+panel[1]-1)/panel[1], tokens/panel[2]]
+    else
+      raise "#{label}: no reference for a fused projection" if second_t
+      wide = cols >= 1024 && rows >= 512
+      shader = wide ? 'qwen4_projection32_prompt' : 'qwen4_projection_prompt'
+      ref_grid = [(groups+1)/2, tokens/(wide ? 32 : 16)]
+    end
+
+    if override
+      gemm_path = override
+      gemm_bm = Integer(ENV.fetch('CANDIDATE_BM'))
+      gemm_tokens = Integer(ENV.fetch('CANDIDATE_BN'))
+      gemm_wave32 = ENV.fetch('CANDIDATE_WAVE32', '1') == '1'
+    else
+      name, rows_per_cluster, gemm_tokens = Citron::Qwen4::BUTTERFLY_PANELS[[cols, !second_t.nil?]]
+      next puts("#{label}: no RDNA2 candidate") unless panel && name && (tokens % gemm_tokens).zero?
+      gemm_path = File.join(build, "#{name}.spv")
+      width = (first & 1024) != 0 ? 8 : (first & 512) != 0 ? 16 : 32
+      gemm_bm = 128 / width * rows_per_cluster
+      gemm_wave32 = Citron::Qwen4.allocate.send(:variant_loader, name) == :add_wave32_variant
+    end
+    candidate = File.basename(gemm_path, '.spv')
+    row_bytes = weights.row_size(first_t)
+    weight_words = (rows * row_bytes + 3) / 4
+    t0 = tables.size / 4
+    wa = t0
+    wb = wa + weight_words
+    qx = wb + (second_t ? weight_words : 0)
+    inv = qx + tokens * blocks * 10
+    residual = inv + tokens
+    out = residual + tokens * rows
+    total = out + 4 * tokens * rows
+    vk.open(total * 4, File.join(build, 'prepare.spv'), profile_decode: true) do |ctx, arena|
+      formats = [first, second].pack('L2')
+      ref_code = File.binread(File.join(build, "#{shader}.spv"))
+      vk.check(vk.add_variant(ctx, ref_code, ref_code.bytesize, 2, formats))
+      width = (first & 1024) != 0 ? 8 : (first & 512) != 0 ? 16 : 32
+      gemm_formats = [first, second]
+      gemm_formats[0] |= (blocks / width) << 12 if candidate_gemm
+      gemm_code = File.binread(gemm_path)
+      vk.check(vk.public_send(gemm_wave32 ? :add_wave32_variant : :add_variant, ctx, gemm_code, gemm_code.bytesize, 2, gemm_formats.pack('L2')))
+      arena[0, tables.size] = tables
+      [[first_t, wa], [second_t, wb]].each do |t, at|
+        next unless t
+        raw = io.pread(rows * row_bytes, t.offset)
+        type_id = Citron::GGUF::TYPES.index(t.type)
+        abort "#{label}: invalid compact tile" unless weights.compact_tiles(type_id, raw, arena + at * 4, cols, rows).zero?
+      end
+      # The first token's activation is all zero scales to exercise that path.
+      inputs = Array.new(tokens * blocks) do |i|
+        codes = rng.bytes(32)
+        [i < blocks ? 0.0 : rng.rand * 0.02].pack('e') + codes + [codes.unpack('c*').sum].pack('l')
+      end.join
+      arena[qx * 4, inputs.bytesize] = inputs
+      arena[inv * 4, tokens * 4] = Array.new(tokens) { rng.rand + 0.5 }.pack('e*')
+      arena[residual * 4, rows * tokens * 4] = Array.new(rows * tokens) { rng.rand - 0.5 }.pack('e*')
+      vk.check(vk.upload(ctx))
+      gemm_rows = second_t && candidate_gemm ? gemm_bm / 2 : gemm_bm
+      gemm_grid = [(rows + gemm_rows - 1) / gemm_rows, tokens / gemm_tokens]
+      variants = [[0, 0], [inv, residual]]
+      variants.each_with_index do |(i, r), v|
+        params = [0, qx, out + 2 * v * tokens * rows, cols, wa, wb, r, i, t0, rows] + [0] * 6
+        vk.record_grid(ctx, 1, params.pack('L16'), *ref_grid, 1)
+        params[2] += tokens * rows
+        vk.record_grid(ctx, 2, params.pack('L16'), *gemm_grid, 1)
+      end
+      vk.output(ctx, out * 4, 4 * tokens * rows * 4)
+      params = [0, qx, total - tokens * rows, cols, wa, wb, 0, 0, t0, rows] + [0] * 6
+      repeats.times do
+        vk.record_grid(ctx, 1, params.pack('L16'), *ref_grid, 1)
+        vk.record_grid(ctx, 2, params.pack('L16'), *gemm_grid, 1)
+      end
+      vk.check(vk.finish(ctx))
+      # Replays warm the clocks. The inputs do not change, so neither do the outputs.
+      3.times { vk.check(vk.run(ctx)) }
+      n = 4 + 2 * repeats
+      buf = "\0" * (8 * n)
+      got = vk.last_times(ctx, buf, n)
+      times = buf.unpack('d*').first(got)
+      ref_ms = times.drop(4).each_slice(2).map(&:first).sort[repeats/2]
+      gemm_ms = times.drop(4).each_slice(2).map(&:last).sort[repeats/2]
+      words = tokens * rows
+      a = arena[out * 4, words * 4] + arena[(out + 2 * words) * 4, words * 4]
+      b = arena[(out + words) * 4, words * 4] + arena[(out + 3 * words) * 4, words * 4]
+      if a == b
+        detail = 'bit-identical'
+      else
+        failures += 1
+        fa, fb = a.unpack('e*'), b.unpack('e*')
+        diff = fa.each_index.reject { |k| [fa[k]].pack('e') == [fb[k]].pack('e') }
+        max = diff.map { |k| (fa[k] - fb[k]).abs }.max
+        l2 = Math.sqrt(fa.zip(fb).sum { |x, y| (x - y)**2 } / fa.sum { |x| x * x })
+        k = diff.first
+        detail = "MISMATCH #{diff.size}/#{fa.size} words, max abs #{max}, rel L2 #{l2}, first variant #{k / words} token #{k % words / rows} row #{k % rows}: #{fa[k]} vs #{fb[k]}"
+      end
+      macs = rows * cols * tokens * (second_t ? 2 : 1)
+      puts format('%-24s %5dx%-5d %-24s %7.3f ms (%4.1f TMAC/s)  %-22s %7.3f ms (%4.1f TMAC/s)  %s',
+                  label, cols, rows, shader, ref_ms, macs / ref_ms / 1e9, candidate, gemm_ms, macs / gemm_ms / 1e9, detail)
+    end
+  end
+end
+exit(failures.zero? ? 0 : 1)

@@ -1,0 +1,89 @@
+#!/usr/bin/env ruby
+# Differential check and timing of qwen4_sparse_tiles, the decode sparse
+# attention over 2,048 selected positions (512 pools of four).
+#
+#   bench-decode-attention BASE.spv NEW.spv [--context N] [--split N]
+#
+# Random Q8 keys and values fill eight layers of a context of N positions
+# (default 32768), so the selected rows come from DRAM as in decode. Both
+# kernels must write bit-identical partial sums, maxima and denominators.
+require 'optparse'
+require_relative '../lib/citron/compute'
+
+context, split, runs = 32_768, 32, 40
+OptionParser.new do |o|
+  o.on('--context N', Integer) { |n| context = n }
+  o.on('--split N', Integer) { |n| split = n }
+  o.on('--runs N', Integer) { |n| runs = n }
+end.parse!
+abort "usage: #{$0} BASE.spv NEW.spv [--context N]" unless ARGV.size == 2
+vk = Citron::Compute
+rng = Random.new(3)
+heads, kvheads, dim, head_words = 16, 2, 256, 68
+selected = 2048
+splits = (selected + split - 1) / split
+layers = 8
+pools = context / 4
+cache_words = context * kvheads * head_words
+top = 0
+alloc = ->(n) { at = top; top += n; at }
+q = alloc.(layers * heads * dim)
+last = alloc.(1)
+selection = alloc.(layers * selected / 4)
+kv = Array.new(layers) { [alloc.(cache_words), alloc.(cache_words)] }
+partial_words = heads * splits * (dim + 2)
+partials = Array.new(2) { Array.new(layers) { alloc.(partial_words) } }
+abort 'arena too large' if top * 4 >= 2**32
+
+vk.open(top * 4, ARGV[0], profile_decode: true) do |ctx, arena|
+  code = File.binread(ARGV[1])
+  vk.check(vk.add_kernel(ctx, code, code.bytesize))
+  arena[q * 4, layers * heads * dim * 4] = Array.new(layers * heads * dim) { rng.rand * 4 - 2 }.pack('e*')
+  arena[last * 4, 4] = [selected - 1].pack('L')
+  layers.times do |l|
+    ids = (0...pools).to_a.sample(selected / 4, random: rng).sort
+    arena[(selection + l * selected / 4) * 4, selected] = ids.pack('L*')
+  end
+  # 64 random head blocks (64 code words and eight FP16 scales each) repeat
+  # through the cache, which keeps the setup fast.
+  heads_blob = Array.new(64) do
+    rng.bytes(256) + Array.new(4) { (0x2000 + rng.rand(0x800)) | ((0x2000 + rng.rand(0x800)) << 16) }.pack('L*')
+  end.join
+  kv.flatten.each do |base|
+    (0...cache_words * 4).step(heads_blob.bytesize) do |at|
+      n = [heads_blob.bytesize, cache_words * 4 - at].min
+      arena[base * 4 + at, n] = heads_blob[0, n]
+    end
+  end
+  vk.check(vk.upload(ctx))
+  reps = 8
+  reps.times do
+    2.times do |k|
+      layers.times do |l|
+        params = [q + l * heads * dim, kv[l][0], kv[l][1], partials[k][l], last, dim, kvheads, heads / kvheads, splits,
+                  selection + l * selected / 4, 0, 0, 0, split]
+        vk.record_grid(ctx, k, params.pack('L*').ljust(64, "\0"), splits, 1, kvheads)
+      end
+    end
+  end
+  first = partials.flatten.min
+  vk.output(ctx, first * 4, (top - first) * 4)
+  vk.check(vk.finish(ctx))
+  samples = []
+  runs.times do |r|
+    vk.check(vk.run(ctx))
+    buf = "\0" * (8 * 8192)
+    n = vk.last_times(ctx, buf, 8192)
+    samples << buf.unpack('d*').first(n) if r >= runs - 5
+  end
+  t = 2.times.map { |k| samples.flat_map { |s| s.each_slice(layers).select.with_index { |_, j| j % 2 == k }.flatten } }
+  med = ->(v) { s = v.sort; s[s.size / 2] * 1000 }
+  same = layers.times.all? { |l| arena[partials[0][l] * 4, partial_words * 4] == arena[partials[1][l] * 4, partial_words * 4] }
+  vals = arena[partials[1][0] * 4, partial_words * 4].unpack("e*")
+  bad = vals.each_index.reject { |i| vals[i].finite? }
+  warn "non-finite at #{bad.first(5).map { |i| [i / (dim + 2), i % (dim + 2)] }.inspect} of #{bad.size}" unless bad.empty?
+  finite = bad.empty?
+  printf "sparse_tiles context %d split %d: base %.2f us new %.2f us, %s%s\n", context, split, med.(t[0]), med.(t[1]),
+         same ? 'bit-identical' : 'MISMATCH', finite ? '' : ' (non-finite)'
+  exit(same ? 0 : 1)
+end

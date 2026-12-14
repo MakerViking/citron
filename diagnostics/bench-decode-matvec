@@ -43,6 +43,7 @@ groups.each do |suffix, picked|
   cols, rows = t0.dims
   tile = Citron::Qwen4::TILES[t0.type]
   format, layout = if tile then tile
+                   elsif t0.type == 'BF16' && ENV['BF16_ROWS'] then [1, :rows]
                    elsif t0.type == 'BF16' && cols % 1024 == 0 && rows % 16 == 0 then [15, :half_planes]
                    else next puts("#{suffix}: unsupported #{t0.type}")
                    end
@@ -71,7 +72,7 @@ groups.each do |suffix, picked|
     arena[0, tables.bytesize] = tables
     arena[x * 4, cols * 4] = Array.new(cols) { rng.rand * 2 - 1 }.pack('e*')
     picked.first(distinct).each_with_index do |(t, file), i|
-      File.open(file, 'rb') { |io| weights.load(io, t, arena + (base + i * wwords) * 4, layout == :half_planes, tile_words: layout) }
+      File.open(file, 'rb') { |io| weights.load(io, t, arena + (base + i * wwords) * 4, %i[half_planes rows].include?(layout), tile_words: layout == :rows ? nil : layout) }
     end
     (distinct...slots).each { |i| arena[(base + i * wwords) * 4, wwords * 4] = arena[(base + (i % distinct) * wwords) * 4, wwords * 4] }
     vk.check(vk.upload(ctx))

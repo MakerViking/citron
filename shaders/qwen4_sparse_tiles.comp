@@ -22,6 +22,22 @@ shared vec4 scores[16][2], rescale[2];
 
 float cached(uint base,uint at) { return cache_value(base+(at/256)*Q8_HEAD_WORDS,at%256); }
 
+// Values of channel `lane` for 16 positions from `first`, and the keys of
+// position first+lane/16 that this lane multiplies. Positions past `stop`
+// repeat the last one, so that no load is conditional, and their values are
+// replaced by zero. Unused keys are never read.
+void load_step(uint first,uint stop,uint kvhead,uint selection,uint lane,out float values[16],out float keys[16]) {
+    uint count=min(16,stop-first);
+    [[unroll]] for(uint i=0;i<16;i++) {
+        uint at=first+min(i,count-1);
+        float value=cached(p.v,((w[selection+at/4]*4+at%4)*p.kvheads+kvhead)*p.dim+lane);
+        values[i]=i<count ? value : 0;
+    }
+    uint pos=min(first+lane/16,stop-1);
+    uint base=((w[selection+pos/4]*4+pos%4)*p.kvheads+kvhead)*p.dim;
+    [[unroll]] for(uint j=0;j<16;j++) keys[j]=cached(p.k,base+lane%16+16*j);
+}
+
 void main() {
     uint token=gl_WorkGroupID.y, kvhead=gl_WorkGroupID.z, split=gl_WorkGroupID.x;
     uint head=kvhead*p.repeat_heads;
@@ -44,17 +60,13 @@ void main() {
         uint count=min(16,stop-first);
         uint pos=first+lane/16;
         // Value loads do not depend on the scores; issue them with the keys.
-        float values[16];
-        [[unroll]] for(uint i=0;i<16;i++) {
-            uint at=first+i;
-            values[i]=i<count ? cached(p.v,((w[selection+at/4]*4+at%4)*p.kvheads+kvhead)*p.dim+lane) : 0;
-        }
+        float values[16], keys[16];
+        load_step(first,stop,kvhead,selection,lane,values,keys);
         vec4 da=vec4(0),db=vec4(0);
         if(pos<stop) {
-            uint base=((w[selection+pos/4]*4+pos%4)*p.kvheads+kvhead)*p.dim;
             [[unroll]] for(uint j=0;j<16;j++) {
                 uint i=lane%16+16*j;
-                float key=cached(p.k,base+i);
+                float key=keys[j];
                 da=fma(vec4(key),query[i][0],da);
                 db=fma(vec4(key),query[i][1],db);
             }

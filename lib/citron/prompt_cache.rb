@@ -1,12 +1,21 @@
 require_relative 'generation'
+require_relative 'media'
 
 module Citron
   # One resident sequence. The token history describes the KV actually written on
   # device, including any accepted draft tokens. Checkpoints only belong to this history.
+  #
+  # Images: a history is its Integer ids (IMAGE_PAD at every image row) plus its
+  # media list (Citron::Media with slot, nx, ny and digest; embeddings are never
+  # retained here). Two histories only share a prefix up to the first image that
+  # starts inside it and differs in identity, so equal runs of IMAGE_PAD from
+  # different images never alias. A checkpoint at n belongs to the media of its
+  # history that start before n: reuse is clamped before any differing image, so
+  # the surviving prefix of a history always has the media it was written with.
   class PromptCache
     SPACING = 8192
     MAX_CHECKPOINTS = 32
-    Parked = Struct.new(:key, :tokens, :kv, :target, :draft, :checkpoints, :bytes)
+    Parked = Struct.new(:key, :tokens, :kv, :target, :draft, :checkpoints, :bytes, :media)
     attr_reader :cached_tokens
 
     def initialize(model, vocab, capacity, draft: nil, looped: nil, langfix: false, gpu_index: nil, sessions: 4, ram_mib: 8192)
@@ -15,6 +24,7 @@ module Citron
       @session_limit, @budget = sessions, ram_mib*1024**2
       @parked = []
       @checkpoints = {}
+      @media = []
       @model, @vocab, @capacity, @draft, @gpu_index = model, vocab, capacity, draft, gpu_index
     end
 
@@ -27,13 +37,19 @@ module Citron
       @lifetime&.close
       @lifetime = @configuration = @target = @drafter = nil
       @checkpoints = {}
+      @media = []
     end
 
-    def generate(ids, limit, sampling:, seed:, reuse:, key: nil, timings: nil, &emit)
+    # media lists the prompt's images with absolute slots (see Citron::Media). embed
+    # is called as embed.(i) for each media[i] that is not entirely inside the reused
+    # prefix and must return its embedding rows; it is not called for the others.
+    # Every target call gets the whole list as media: (only when it is nonempty, so
+    # text-only calls are unchanged).
+    def generate(ids, limit, sampling:, seed:, reuse:, key: nil, timings: nil, media: [], embed: nil, &emit)
       sampling = sampling.for_generation(@vocab, ids)
       bind(sampling,ids.size-1)
       boundary = ids.size - 1
-      position = select_session(key,ids,boundary,reuse)
+      position = select_session(key,ids,media,boundary,reuse)
       unless position == @target.position
         target_state, draft_state = @checkpoints[position]
         @target.rewind(position,target_state)
@@ -42,9 +58,21 @@ module Citron
       end
       trim_parked(@session_limit-1, @checkpoints.size*state_bytes)
       @key = key
+      history = media.map { |m| Media.new(slot: m.slot, nx: m.nx, ny: m.ny, digest: m.digest) }
+      @media = history.select { |m| m.slot < position }
       @cached_tokens = @target.position
       fresh = ids.size - @cached_tokens - (limit.zero? ? 1 : 0)
       timings&.start_prompt(fresh, @cached_tokens)
+      # The device holds a consistent prefix here, so an encoder failure keeps it.
+      encoding = true
+      media.each_with_index do |m, i|
+        next if m.slot + m.rows <= position || m.embeddings
+        raise ArgumentError, 'image embeddings are unavailable' unless embed
+        m.embeddings = embed.(i)
+      end
+      encoding = false
+      @media = history
+      images = media.empty? ? {} : {media: media}
       @drafter&.flush_injection
       while @target.position < boundary
         pos = @target.position
@@ -53,7 +81,7 @@ module Citron
           # Everything before this suffix falls out of the drafter's sliding window.
           @drafter.rewind(nil)
         end
-        @target.prefill(ids.slice(pos,stop-pos)) do |first,n|
+        @target.prefill(ids.slice(pos,stop-pos), **images) do |first,n|
           next unless @drafter
           offset = [stop-2048-first,0].max
           retained = [n-2048,0].max
@@ -70,25 +98,25 @@ module Citron
 
       rng = Random.new(seed)
       @target.langfix_phase = LangFixPhase.new(@vocab,ids) if @langfix
-      row = @target.step(ids.last)
+      row = @target.step(ids.last, **images)
       token = sampling.sample(row,rng)
       timings&.finish_prompt
       if @drafter
         @drafter.inject(boundary,1,defer:true)
         adaptive = DFlash2::AdaptiveWindow.new if sampling.greedy_throughout?
         DFlash2.decode(@target,@drafter,@vocab,token,limit,@capacity,8,sampling,rng,
-                       Random.new(seed ^ 0x85ebca6b),0.35,adaptive,&emit)
+                       Random.new(seed ^ 0x85ebca6b),0.35,adaptive,**images,&emit)
       else
         limit.times do |i|
           break if Vocab.eog?(@vocab,token)
           yield token
           sampling = sampling.after_token(token)
-          token = sampling.sample(@target.step(token),rng) if i+1 < limit
+          token = sampling.sample(@target.step(token, **images),rng) if i+1 < limit
         end
       end
     rescue StandardError
       # A failed dispatch may already have changed part of the device state.
-      release_graph
+      release_graph unless encoding
       raise
     end
 
@@ -113,23 +141,35 @@ module Citron
       @configuration = key
     end
 
-    def reusable(tokens, checkpoints, ids, boundary)
+    def reusable(tokens, history, checkpoints, ids, media, boundary)
       n = 0
       max = [tokens.size,boundary].min
       n += 1 while n < max && ids[n] == tokens[n]
+      n = PromptCache.media_prefix(n, history, media)
       return n if n == tokens.size
       checkpoints.keys.select { |pos| pos <= n }.max || 0
     end
 
-    def select_session(key, ids, boundary, reuse)
+    # Clamp an Integer prefix match n to the first image starting before n that is
+    # not identical (slot, grid and digest) in both media lists. An image that
+    # straddles n with the same identity stays reusable: restoring inside it only
+    # needs that image's embeddings again.
+    def self.media_prefix(n, a, b)
+      identity = ->(m) { [m.slot, m.nx, m.ny, m.digest] }
+      left = a.select { |m| m.slot < n }.map(&identity)
+      right = b.select { |m| m.slot < n }.map(&identity)
+      ((left - right) + (right - left)).map(&:first).push(n).min
+    end
+
+    def select_session(key, ids, media, boundary, reuse)
       live = @target.tokens
-      active = reuse && key == @key ? reusable(live,@checkpoints,ids,boundary) : 0
+      active = reuse && key == @key ? reusable(live,@media,@checkpoints,ids,media,boundary) : 0
       best = nil
       position = active
       if reuse
         @parked.each do |entry|
           next unless entry.key == key
-          n = reusable(entry.tokens,entry.checkpoints,ids,boundary)
+          n = reusable(entry.tokens,entry.media,entry.checkpoints,ids,media,boundary)
           next if key.nil? && n*4 < entry.tokens.size
           best, position = entry, n if n > position
         end
@@ -139,6 +179,7 @@ module Citron
         park unless key && key == @key
         @target.transfer_kv(position,best.kv)
         @target.tokens.replace(best.tokens.first(position))
+        @media = best.media.select { |m| m.slot < position }
         target_state,draft_state = if position == best.tokens.size
                                      [best.target,best.draft]
                                    else
@@ -167,7 +208,7 @@ module Citron
     def park(max_entries = @session_limit-1)
       tokens = @target.tokens
       return if tokens.empty? || max_entries.zero?
-      bytes = @target.kv_bytes(tokens.size) + state_bytes + tokens.size*8
+      bytes = @target.kv_bytes(tokens.size) + state_bytes + tokens.size*8 + @media.size*128
       return if bytes > @budget
       @parked.delete_if { |entry| entry.key == @key } if @key
       points = @checkpoints.dup
@@ -175,7 +216,7 @@ module Citron
       bytes += points.size*state_bytes
       trim_parked(max_entries-1, bytes)
       @parked << Parked.new(@key,tokens.dup,@target.transfer_kv(tokens.size),@target.snapshot,
-                            @drafter&.snapshot,points,bytes)
+                            @drafter&.snapshot,points,bytes,@media)
     end
 
     def checkpoint(position)

@@ -13,7 +13,7 @@ module Citron
 
     def run(path, prompt, limit=nil, context_size: nil, gpu_index: nil, draft: nil, langfix: false, looped: nil, sampling: nil,
             seed: draft ? 42 : 1, prefill_batch: nil, dflash2_confidence: nil, dflash2_width: nil, dflash2_adaptive: nil,
-            media_embeddings: [], **sampling_options)
+            images: [], mmproj: nil, media_embeddings: [], **sampling_options)
       text = prompt.respond_to?(:read) ? prompt.read : File.binread(prompt)
       sampling ||= Sampling.for_prompt(text, draft: draft, **sampling_options)
       start = clock
@@ -22,10 +22,15 @@ module Citron
       capacity = context_size || fit_context(model, prefill_batch, draft: draft, looped: looped)
       validate_model(model, capacity)
       vocab = Vocab.open(path)
-      if media_embeddings.empty?
-        ids, media = Vocab.tokens(vocab, sampling.format_prompt(text)), []
-      else
+      raise ArgumentError, '--image and --media-embeddings cannot be combined' unless images.empty? || media_embeddings.empty?
+      if !images.empty?
+        require_relative 'images'
+        ids, media = Images.cli_prompt(vocab, text, sampling, images, Images.open_vision(mmproj, model),
+                                       model.metadata.fetch('qwen4exp.embedding_length'))
+      elsif !media_embeddings.empty?
         ids, media = image_prompt(vocab, sampling.format_prompt(text), media_embeddings)
+      else
+        ids, media = Vocab.tokens(vocab, sampling.format_prompt(text)), []
       end
       generate(model, vocab, ids, limit, media: media, sampling: sampling, capacity: capacity, draft: draft, langfix: langfix, looped: looped,
                seed: seed, prefill_batch: prefill_batch, gpu_index: gpu_index, start: start,

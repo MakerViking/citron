@@ -1,10 +1,21 @@
 require 'minitest/autorun'
 require 'stringio'
 require_relative '../lib/citron/server'
+require_relative 'vision_support'
 
 class ServerTest < Minitest::Test
-  Request = Struct.new(:path,:request_method,:body) do
-    def [](name) = (name == 'content-type' ? 'application/json' : nil)
+  # Like WEBrick: the body arrives in chunks, and Content-Length is optional.
+  Request = Struct.new(:path,:request_method,:raw,:length) do
+    def [](name)
+      case name
+      when 'content-type' then 'application/json'
+      when 'content-length' then length&.to_s
+      end
+    end
+    def body
+      (0...raw.bytesize).step(1024**2) { |i| yield raw.byteslice(i,1024**2) }
+      nil
+    end
   end
   Response = Struct.new(:status,:body,:chunked) do
     def []=(key,value)
@@ -25,12 +36,14 @@ class ServerTest < Minitest::Test
     @server.instance_variable_set(:@cache, @cache)
   end
 
-  def request(data, path = '/v1/chat/completions', pieces: [])
+  def request(data, path = '/v1/chat/completions', pieces: [], raw: nil, length: nil)
     res = Response.new(200)
-    req = Request.new(path, 'POST', JSON.generate(data))
+    raw ||= JSON.generate(data)
+    req = Request.new(path, 'POST', raw, length || raw.bytesize)
     Citron::Vocab.stub(:tokens,[11,12]) do
       Citron::Vocab.stub(:piece, ->(_,i) { pieces.fetch(i) }) do
-        generate = lambda do |ids, limit, timings:, sampling:, seed:, **, &emit|
+        generate = lambda do |ids, limit, timings:, sampling:, seed:, media: [], embed: nil, **, &emit|
+          @generated = [ids, media, media.each_index.map { |i| embed.(i) }]
           yield sampling, seed, limit if block_given?
           timings.start_prompt(ids.size - @cache.cached_tokens - (limit.zero? ? 1 : 0), @cache.cached_tokens)
           timings.finish_prompt
@@ -166,5 +179,121 @@ class ServerTest < Minitest::Test
     end
     status,_ = request({model:'absent',prompt:'x'},'/v1/completions')
     assert_equal 404,status
+  end
+
+  def get(path)
+    @server.instance_variable_set(:@model, Struct.new(:path,:metadata).new('/models/test.gguf', {}))
+    @server.instance_variable_set(:@defaults, Citron::Sampling.new)
+    res = Response.new(200)
+    @server.handle(Request.new(path, 'GET', '', nil), res)
+    JSON.parse(res.body)
+  end
+
+  def enable_vision(width: 4, cache_mib: 1)
+    @vision = VisionSupport::Vision.new(width)
+    @server.instance_variable_set(:@vision, @vision)
+    @server.instance_variable_set(:@vision_identity, ['mmproj.gguf', 1, 2, 8, 2116])
+    @server.instance_variable_set(:@embedding_width, width)
+    @server.instance_variable_set(:@embeddings, Citron::Images::EmbeddingCache.new(cache_mib*1024**2))
+  end
+
+  def image_message(*images, text: 'What is this?')
+    {messages: [{role: 'user', content: [{type: 'text', text: text}, *images.map { |b| VisionSupport.part(b) }]}]}
+  end
+
+  def test_body_limit
+    status, body = request(nil, raw: '{}', length: 64*1024**2 + 1)
+    assert_equal 413, status
+    assert_equal 'request body too large (max 64 MiB)', JSON.parse(body).dig('error','message')
+    # Without a usable Content-Length the body is counted as it arrives.
+    status, = request(nil, raw: ' ' * (64*1024**2 + 1), length: 0)
+    assert_equal 413, status
+    padded = JSON.generate({messages: [{role: 'user', content: 'Hi'}]}).ljust(64*1024**2)
+    status, = request(nil, raw: padded, pieces: ['ok'])
+    assert_equal 200, status
+  end
+
+  def test_image_requests_without_an_mmproj
+    status, body = request(image_message(VisionSupport.image(1, 1)))
+    assert_equal 400, status
+    assert_equal 'image input is not supported: start citron with --mmproj', JSON.parse(body).dig('error','message')
+    assert_equal false, get('/props').dig('modalities','vision')
+    refute get('/props').key?('vision')
+    assert_equal %w[text], get('/v1/models').dig('data',0,'architecture','input_modalities')
+  end
+
+  def test_vision_is_advertised_when_loaded
+    enable_vision
+    props = get('/props')
+    assert_equal true, props.dig('modalities','vision')
+    assert_equal 2116, props.dig('vision','image_max_tokens')
+    assert_equal false, props.dig('vision','remote_urls')
+    assert_equal %w[text image], get('/v1/models').dig('data',0,'architecture','input_modalities')
+    assert_equal %w[text image], get('/v1/models/test-model').dig('architecture','input_modalities')
+  end
+
+  def test_images_reach_the_engine_with_slots_and_cached_embeddings
+    enable_vision
+    image = VisionSupport.image(3, 2)
+    status, body = request(image_message(image), pieces: ['ok'])
+    assert_equal 200, status
+    ids, media, embedded = @generated
+    assert_equal 1, media.size
+    m = media.first
+    assert_equal [2, 3, 2, Digest::SHA256.hexdigest(image)], [m.slot, m.nx, m.ny, m.digest]
+    assert_equal [11,12] + [Citron::IMAGE_PAD]*6 + [11,12], ids
+    assert_equal 6*4*4, embedded.first.bytesize
+    assert_equal ids.size, JSON.parse(body).dig('usage','prompt_tokens')
+    assert_equal 1, @vision.encodes
+    # The same image again comes from the embedding cache, not the encoder.
+    request(image_message(image, image, text: 'Again'), pieces: ['ok'])
+    assert_equal 1, @vision.encodes
+    assert_same @generated[2][0], @generated[2][1]
+    assert_equal [2, 2+6+2], @generated[1].map(&:slot)
+  end
+
+  def test_image_limits_and_errors
+    enable_vision
+    one = VisionSupport.image(1, 1)
+    status, body = request(image_message(*[one]*17))
+    assert_equal [400, 'at most 16 images per request'], [status, JSON.parse(body).dig('error','message')]
+    status, body = request({messages: [{role: 'system', content: [VisionSupport.part(one)]}, {role: 'user', content: 'Hi'}]})
+    assert_equal [400, 'image parts are only supported in user and tool messages'], [status, JSON.parse(body).dig('error','message')]
+    status, body = request({messages: [{role: 'user', content: [{type: 'image_url', image_url: {url: 'http://127.0.0.1/x.png'}}]}]})
+    assert_equal 400, status
+    assert_match(/remote image URLs are not supported/, JSON.parse(body).dig('error','message'))
+    status, body = request({messages: [{role: 'user', content: 'a <|image_pad|> b'}]})
+    assert_equal [400, 'message contains a reserved vision token'], [status, JSON.parse(body).dig('error','message')]
+    @server.instance_variable_set(:@capacity, 10)
+    status, body = request(image_message(VisionSupport.image(3, 3)))
+    assert_equal [400, 'prompt has 13 tokens with a context size of 10'], [status, JSON.parse(body).dig('error','message')]
+    assert_equal 0, @vision.encodes
+  end
+
+  def test_encoder_grid_mismatch_is_a_server_error
+    enable_vision
+    @vision.grid_override = [2, 3]
+    status = nil
+    _, log = capture_io { status, = request(image_message(VisionSupport.image(3, 2))) }
+    assert_equal 500, status
+    assert_match(/image encoder produced a 2x3 grid; the layout predicted 3x2/, log)
+  end
+
+  # The header passes #layout but the data does not decode: a client error, also
+  # after a stream has started (images are encoded inside the request lock).
+  def test_undecodable_image_is_a_client_error_when_streamed_too
+    enable_vision
+    @vision.define_singleton_method(:encode) { |_| raise ArgumentError, 'could not decode the image' }
+    good, bad = VisionSupport.image(1, 1, 'good'), VisionSupport.image(2, 1, 'bad')
+    status, body = request(image_message(good, bad))
+    assert_equal [400, 'image 1: could not decode the image'], [status, JSON.parse(body).dig('error','message')]
+    status, body = nil
+    _, log = capture_io { status, body = request(image_message(good, bad).merge(stream: true)) }
+    assert_equal 200, status
+    events = body.scan(/^data: (.*)$/).flatten
+    assert_equal '[DONE]', events.last
+    error = JSON.parse(events[-2]).fetch('error')
+    assert_equal ['invalid_request_error', 'image 1: could not decode the image'], [error['type'], error['message']]
+    assert_match(/image 1: could not decode the image/, log)
   end
 end

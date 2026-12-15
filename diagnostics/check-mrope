@@ -1,0 +1,304 @@
+#!/usr/bin/env ruby
+# GPU M-RoPE against a CPU float32 reference of ggml's IMROPE (sections
+# [11,11,10,0], 64 rotary dims, base 1e7), with nonzero per-row deltas from a
+# layout with images (lib/citron/mrope.rb). No model is loaded.
+#
+#   op 5        decode rope_norm (attention Q/K, 256 wide; indexer query, 128)
+#   op 5 rows   the same rows in one prefill dispatch (decode_qwen4_prompt)
+#   pool        pooled indexer keys, rotated at the pool's first member, by
+#               decode op 29, serial prompt op 29, qwen4_pool_prompt (prefill)
+#               and op 45 (verification rows)
+#
+# The CPU reference builds theta by repeated multiplication like ggml; the
+# shaders keep Citron's pow form, so they agree to rounding, not bit for bit.
+# A swapped h/w control shows the tolerance would catch a wrong section. The
+# GPU paths must agree with each other bit for bit, zero deltas must equal no
+# deltas, and deltas (d,d,d) at slot s must equal slot s+d.
+#
+# Usage: tools/gpu.sh diagnostics/check-mrope
+require_relative '../lib/citron/compute'
+require_relative '../lib/citron/mrope'
+
+vk = Citron::Compute
+BUILD = File.expand_path('../build', __dir__)
+FREQ = 1.0e7
+ROT = 64
+EPS = 1.0e-6
+rng = Random.new(29)
+
+def f32(x) = [x].pack('e').unpack1('e')
+def bits(x) = [x].pack('e').unpack1('L<')
+
+# ggml IMROPE: [cos,sin] per rotary pair for (t,h,w), float32 chains.
+def imrope_cache(t, h, w, rot = ROT)
+  scale = f32(f32(FREQ)**f32(-2.0 / rot))
+  tt, th, tw = f32(t), f32(h), f32(w)
+  (0...rot / 2).map do |k|
+    theta = if k % 3 == 1 && k < 33 then th
+            elsif k % 3 == 2 && k < 30 then tw
+            elsif k % 3 == 0 && k < 33 then tt
+            else 0.0
+            end
+    tt, th, tw = f32(tt * scale), f32(th * scale), f32(tw * scale)
+    [f32(Math.cos(theta)), f32(Math.sin(theta))]
+  end
+end
+
+def rotate(x, cache, rot = ROT)
+  y = x.dup
+  (0...rot / 2).each do |k|
+    c, s = cache[k]
+    a, b = x[k], x[k + rot / 2]
+    y[k] = a * c - b * s
+    y[k + rot / 2] = a * s + b * c
+  end
+  y
+end
+
+def rms_scale(x, g)
+  inv = 1.0 / Math.sqrt(x.sum { |v| v * v } / x.size + EPS)
+  x.each_with_index.map { |v, i| v * inv * g[i] }
+end
+
+# Relative L2 error of a against b.
+def rel(a, b)
+  num = a.zip(b).sum { |x, y| (x - y)**2 }
+  Math.sqrt(num / b.sum { |y| y * y })
+end
+
+failed = false
+check = lambda do |ok, message|
+  puts "#{ok ? 'ok  ' : 'FAIL'} #{message}"
+  failed ||= !ok
+end
+
+def unpack_halves(words)
+  words.unpack('L<*').flat_map { |w| [w & 0xffff, w >> 16] }.map do |h|
+    sign = h >> 15 == 1 ? -1.0 : 1.0
+    exp = (h >> 10) & 31
+    frac = h & 1023
+    if exp.zero? then sign * frac * 2.0**-24
+    elsif exp == 31 then Float::NAN
+    else sign * (1 + frac / 1024.0) * 2.0**(exp - 15)
+    end
+  end
+end
+
+# A sequence from slot START with two images; rows near the image ends have
+# pool-first members inside the image.
+START = 4000
+media = [Citron::Media.new(slot: START + 5, nx: 6, ny: 3), Citron::Media.new(slot: START + 30, nx: 2, ny: 7)]
+layout = Citron::MRoPE::Layout.new(media)
+N = 64
+slots = (START...START + N).to_a
+rows = layout.rows(START, N)
+deltas = rows.unpack('l<*').each_slice(6).to_a
+abort 'expected nonzero deltas' if deltas.flatten.all?(&:zero?)
+thw = slots.map { |s| layout.position(s) }
+puts "layout: #{media.map { |m| "#{m.nx}x#{m.ny} image at slot #{m.slot}" }.join(', ')}; " \
+     "#{deltas.count { |d| d[0, 3].any?(&:nonzero?) }} of #{N} rows have own deltas, " \
+     "#{deltas.count { |d| d[3, 3].any?(&:nonzero?) }} pool-first deltas"
+
+# ---------------------------------------------------------------- op 5
+[[256, 4, 'attention'], [128, 4, 'indexer']].each do |dim, heads, label|
+  x = Array.new(N) { Array.new(heads * dim) { rng.rand * 2 - 1 } }
+  g = Array.new(dim) { 0.5 + rng.rand }
+  # Arena: x[N][heads*dim] | g | out decode | out prompt | pos[N] | rope[N*6] | zero row | params
+  a = 0
+  gw = a + N * heads * dim
+  out = gw + dim
+  pout = out + N * heads * dim
+  pos = pout + N * heads * dim
+  rope = pos + N
+  zero = rope + N * 6
+  params = (zero + 6 + 15) / 16 * 16
+  words = params + N * 16
+  decode_out = prompt_out = nil
+  vk.open(words * 4, File.join(BUILD, 'decode_qwen4.spv')) do |ctx, arena|
+    code = File.binread(File.join(BUILD, 'decode_qwen4_prompt.spv'))
+    vk.check(vk.add_kernel(ctx, code, code.bytesize))
+    arena[0, N * heads * dim * 4] = x.flatten.pack('e*')
+    arena[gw * 4, dim * 4] = g.pack('e*')
+    arena[pos * 4, N * 4] = slots.pack('L<*')
+    arena[rope * 4, rows.bytesize] = rows
+    arena[zero * 4, 24] = "\0" * 24
+    # Decode: one row per run, at row 0's addresses.
+    vk.record(ctx, 0, [5, a, gw, out, dim, dim, ROT, pos, bits(EPS), bits(FREQ), rope].then { |v| (v + [0] * (16 - v.size)).pack('L16') }, heads)
+    vk.check(vk.finish(ctx))
+    decode_out = Array.new(N)
+    xs = arena[0, N * heads * dim * 4]
+    N.times do |r|
+      arena[a * 4, heads * dim * 4] = xs.byteslice(r * heads * dim * 4, heads * dim * 4)
+      arena[pos * 4, 4] = [slots[r]].pack('L<')
+      arena[rope * 4, 24] = rows.byteslice(r * 24, 24)
+      vk.check(vk.run(ctx))
+      decode_out[r] = arena[out * 4, heads * dim * 4]
+    end
+  end
+  vk.open(words * 4, File.join(BUILD, 'decode_qwen4.spv')) do |ctx, arena|
+    code = File.binread(File.join(BUILD, 'decode_qwen4_prompt.spv'))
+    vk.check(vk.add_kernel(ctx, code, code.bytesize))
+    arena[0, N * heads * dim * 4] = x.flatten.pack('e*')
+    arena[gw * 4, dim * 4] = g.pack('e*')
+    arena[pos * 4, N * 4] = slots.pack('L<*')
+    arena[rope * 4, rows.bytesize] = rows
+    table = (0...N).map do |r|
+      [5, a + r * heads * dim, gw, pout + r * heads * dim, dim, dim, ROT, pos + r, bits(EPS), bits(FREQ), rope + 6 * r].then { |v| (v + [0] * (16 - v.size)).pack('L16') }
+    end.join
+    arena[params * 4, table.bytesize] = table
+    vk.record_grid(ctx, 1, [params / 16, 0].pack('L2').ljust(64, "\0"), heads, N, 1)
+    vk.check(vk.finish(ctx))
+    vk.check(vk.run(ctx))
+    prompt_out = arena[pout * 4, N * heads * dim * 4]
+  end
+  check.call(decode_out.join == prompt_out, "op 5 #{label}: prefill rows equal decode bit for bit (#{N} rows)")
+  worst = swapped = text = 0.0
+  N.times do |r|
+    t, h, w = thw[r]
+    gpu = decode_out[r].unpack('e*')
+    heads.times do |hd|
+      v = rms_scale(x[r][hd * dim, dim], g)
+      ref = rotate(v, imrope_cache(t, h, w))
+      got = gpu[hd * dim, dim]
+      worst = [worst, rel(got, ref)].max
+      text = [text, rel(got, ref)].max if t == h && h == w
+      swapped = [swapped, rel(got, rotate(v, imrope_cache(t, w, h)))].max if h != w
+    end
+  end
+  check.call(worst < 2e-4, format('op 5 %s vs CPU IMROPE: worst relative L2 %.2e (limit 2e-4; text rows alone %.2e); h/w swapped control %.2e', label, worst, text, swapped))
+  check.call(swapped > 100 * worst, "op 5 #{label}: the swapped control is far outside the tolerance")
+end
+
+# Integer identities of op 5: no pointer == zero deltas; (d,d,d) at s == s+d.
+begin
+  dim, heads = 256, 2
+  x = Array.new(heads * dim) { rng.rand * 2 - 1 }
+  g = Array.new(dim) { 0.5 + rng.rand }
+  out, gw, pos, rope = heads * dim, 2 * heads * dim, 2 * heads * dim + dim, 2 * heads * dim + dim + 1
+  results = {}
+  [[:none, 123457, nil], [:zero, 123457, [0] * 6], [:shift, 123457 + 999, [-999] * 3 + [0] * 3]].each do |name, slot, d|
+    vk.open((rope + 8) * 4, File.join(BUILD, 'decode_qwen4.spv')) do |ctx, arena|
+      arena[0, heads * dim * 4] = x.pack('e*')
+      arena[gw * 4, dim * 4] = g.pack('e*')
+      arena[pos * 4, 4] = [slot].pack('L<')
+      arena[rope * 4, 24] = (d || [0] * 6).pack('l<6')
+      vk.record(ctx, 0, [5, 0, gw, out, dim, dim, ROT, pos, bits(EPS), bits(FREQ), d ? rope : 0].then { |v| (v + [0] * (16 - v.size)).pack('L16') }, heads)
+      vk.check(vk.finish(ctx))
+      vk.check(vk.run(ctx))
+      results[name] = arena[out * 4, heads * dim * 4]
+    end
+  end
+  check.call(results[:none] == results[:zero], 'op 5: zero deltas equal no rope rows bit for bit')
+  check.call(results[:none] == results[:shift], 'op 5: deltas (-999,-999,-999) at slot s+999 equal slot s bit for bit')
+end
+
+# ---------------------------------------------------------------- pooled keys
+keys = Array.new(N) { Array.new(128) { rng.rand * 2 - 1 } }
+norm = Array.new(128) { 0.5 + rng.rand }
+blocks = (START + N) / 4 + 1
+# Arena: keys | norm | positions | rope | ring | 4 dests | op45 scratch | params
+k0 = 0
+nw = N * 128
+pw = nw + 128
+rw = pw + N
+ring = rw + N * 6
+dests = (0...4).map { |i| ring + 512 + i * blocks * 64 }
+scratch = dests.last + blocks * 64
+params = (scratch + 8 * 512 + 15) / 16 * 16
+words = params + N * 16
+pool_args = ->(dest) { [dest, nw, bits(EPS), 64, bits(FREQ)] }
+results = {}
+vk.open(words * 4, File.join(BUILD, 'decode_qwen4.spv')) do |ctx, arena|
+  %w[decode_qwen4_prompt qwen4_pool_prompt].each do |name|
+    code = File.binread(File.join(BUILD, "#{name}.spv"))
+    vk.check(vk.add_kernel(ctx, code, code.bytesize))
+  end
+  arena[0, N * 128 * 4] = keys.flatten.pack('e*')
+  arena[nw * 4, 512] = norm.pack('e*')
+  arena[pw * 4, N * 4] = slots.pack('L<*')
+  arena[rw * 4, rows.bytesize] = rows
+  arena[ring * 4, 2048] = "\0" * 2048
+  dests.each { |d| arena[d * 4, blocks * 256] = "\0" * (blocks * 256) }
+  # 1. Decode op 29, one slot per run at row 0's addresses (keys copied in).
+  input = scratch
+  vk.record(ctx, 0, [29, input, ring, dests[0], pw, nw, bits(EPS), 64, bits(FREQ), 0, rw].then { |v| (v + [0] * (16 - v.size)).pack('L16') }, 1)
+  vk.check(vk.finish(ctx))
+  N.times do |r|
+    arena[input * 4, 512] = keys[r].pack('e*')
+    arena[pw * 4, 4] = [slots[r]].pack('L<')
+    arena[rw * 4, 24] = rows.byteslice(r * 24, 24)
+    vk.check(vk.run(ctx))
+  end
+  results[:decode] = arena[(dests[0] + START / 4 * 64) * 4, N / 4 * 256]
+end
+vk.open(words * 4, File.join(BUILD, 'decode_qwen4.spv')) do |ctx, arena|
+  %w[decode_qwen4_prompt qwen4_pool_prompt].each do |name|
+    code = File.binread(File.join(BUILD, "#{name}.spv"))
+    vk.check(vk.add_kernel(ctx, code, code.bytesize))
+  end
+  arena[0, N * 128 * 4] = keys.flatten.pack('e*')
+  arena[nw * 4, 512] = norm.pack('e*')
+  arena[pw * 4, N * 4] = slots.pack('L<*')
+  arena[rw * 4, rows.bytesize] = rows
+  arena[ring * 4, 2048] = "\0" * 2048
+  dests.each { |d| arena[d * 4, blocks * 256] = "\0" * (blocks * 256) }
+  # 2. Serial prompt op 29 (short prefill tails): token-ordered in one dispatch.
+  table = (0...N).map do |r|
+    [29, r * 128, ring, dests[1], pw + r, nw, bits(EPS), 64, bits(FREQ), 0, rw + 6 * r, 0, 0, 0, 0, pw + r].then { |v| (v + [0] * (16 - v.size)).pack('L16') }
+  end.join
+  arena[params * 4, table.bytesize] = table
+  vk.record_grid(ctx, 1, [params / 16, N].pack('L2').ljust(64, "\0"), 1, 1, 1)
+  # 3. qwen4_pool_prompt (prefill widths): one workgroup per pool.
+  vk.record_grid(ctx, 2, [0, ring + 0, dests[2], pw, nw, bits(EPS), 64, bits(FREQ), N, rw].pack('L*').ljust(64, "\0"), N / 4, 1, 1)
+  vk.check(vk.finish(ctx))
+  vk.check(vk.run(ctx))
+  results[:serial] = arena[(dests[1] + START / 4 * 64) * 4, N / 4 * 256]
+  results[:prefill] = arena[(dests[2] + START / 4 * 64) * 4, N / 4 * 256]
+end
+# 4. Op 45: verification windows of 8 rows; the ring holds the four keys before each window.
+verify = "\0".b * (N / 4 * 256)
+(0...N).step(8) do |w0|
+  vk.open(words * 4, File.join(BUILD, 'decode_qwen4.spv')) do |ctx, arena|
+    code = File.binread(File.join(BUILD, 'decode_qwen4_prompt.spv'))
+    vk.check(vk.add_kernel(ctx, code, code.bytesize))
+    arena[0, N * 128 * 4] = keys.flatten.pack('e*')
+    arena[nw * 4, 512] = norm.pack('e*')
+    arena[pw * 4, N * 4] = slots.pack('L<*')
+    arena[rw * 4, rows.bytesize] = rows
+    # ring[slot%4] holds the key of the latest slot with that residue before w0.
+    state = (0...4).map { |s| (w0 - 4...w0).find { |r| r >= 0 && slots[r] % 4 == s } }.map { |r| r ? keys[r] : Array.new(128, 0.0) }
+    arena[ring * 4, 2048] = state.flatten.pack('e*')
+    arena[dests[3] * 4, blocks * 256] = "\0" * (blocks * 256)
+    table = (0...8).map do |t|
+      r = w0 + t
+      [45, r * 128, ring, dests[3], pw + r, nw, bits(EPS), 64, bits(FREQ), 128, rw + 6 * r, 0, 0, scratch + 512 * t, 8].then { |v| (v + [0] * (16 - v.size)).pack('L16') }
+    end.join
+    arena[params * 4, table.bytesize] = table
+    vk.record_grid(ctx, 1, [params / 16, 0].pack('L2').ljust(64, "\0"), 1, 8, 1)
+    vk.check(vk.finish(ctx))
+    vk.check(vk.run(ctx))
+    verify[w0 / 4 * 256, 512] = arena[(dests[3] + (START + w0) / 4 * 64) * 4, 512]
+  end
+end
+results[:verify] = verify
+%i[serial prefill verify].each do |name|
+  check.call(results[name] == results[:decode], "pooled keys: #{name} equals decode op 29 bit for bit (#{N / 4} pools)")
+end
+worst = swapped = 0.0
+first_image = 0
+(0...N / 4).each do |b|
+  r = 4 * b
+  v = (0...128).map { |i| f32(0.25 * (keys[r][i] + keys[r + 1][i] + keys[r + 2][i] + keys[r + 3][i])) }
+  scaled = rms_scale(v, norm)
+  t, h, w = thw[r]
+  first_image += 1 if [t, h, w] != [slots[r]] * 3 && h != w
+  ref = rotate(scaled, imrope_cache(t, h, w))
+  got = unpack_halves(results[:decode].byteslice(b * 256, 256))
+  worst = [worst, rel(got, ref)].max
+  swapped = [swapped, rel(got, rotate(scaled, imrope_cache(t, w, h)))].max if h != w
+end
+check.call(worst < 2e-3, format('pooled keys vs CPU IMROPE (FP16 output): worst relative L2 %.2e (limit 2e-3); %d pools start on image rows; h/w swapped control %.2e', worst, first_image, swapped))
+check.call(swapped > 10 * worst, 'pooled keys: the swapped control is far outside the tolerance')
+
+puts failed ? 'check-mrope FAILED' : 'check-mrope passed'
+exit(failed ? 1 : 0)

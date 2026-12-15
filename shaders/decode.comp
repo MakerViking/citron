@@ -158,9 +158,12 @@ void delta_prepare() {
         put(p.c+row,sigmoid(readf(p.c+row)));
     }
 }
-// Apply text RoPE to the rotary prefix after per-head RMS normalization.
+#include "mrope.glsl"
+// Apply M-RoPE to the rotary prefix after per-head RMS normalization. The
+// row's (t,h,w) is its slot plus the deltas at p.j (zero for text).
 void rope_norm() {
     uint dim=p.e, base=p.a+row*p.d, pos=w[p.g], rot=p.f;
+    uvec3 at=uvec3(pos)+mrope_shift(p.j,0u);
     const uint R=4;
     float ss=0;
     for(uint t0=lane;t0<dim;t0+=64*R) {
@@ -185,7 +188,7 @@ void rope_norm() {
             float x=a[k]*g[k]*inv;
             if(t<rot) {
                 uint pair=t%(rot/2);
-                float theta=float(pos)*pow(uintBitsToFloat(p.i),-2.0*float(pair)/float(rot));
+                float theta=float(mrope_position(at,pair))*pow(uintBitsToFloat(p.i),-2.0*float(pair)/float(rot));
                 float y=b[k]*h[k]*inv;
                 x=x*cos(theta)+(t<rot/2 ? -y : y)*sin(theta);
             }

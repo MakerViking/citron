@@ -57,7 +57,7 @@ build/prompt_attention.spv: shaders/prompt_attention.comp | build
 
 all: build/decode_qwen4.spv
 
-build/decode_qwen4.spv: shaders/decode.comp shaders/qwen4_ops.glsl shaders/qwen4_pool.glsl shaders/token_dispatch.glsl | build
+build/decode_qwen4.spv: shaders/decode.comp shaders/qwen4_ops.glsl shaders/qwen4_pool.glsl shaders/mrope.glsl shaders/token_dispatch.glsl | build
 	glslc --target-env=vulkan1.3 -DQWEN4 -O $< -o $@
 
 all: build/qwen4_attention.spv
@@ -67,7 +67,7 @@ build/qwen4_attention.spv: shaders/attention_tile.comp shaders/token_dispatch.gl
 
 all: build/decode_qwen4_prompt.spv build/qwen4_attention_prompt.spv
 
-build/decode_qwen4_prompt.spv: shaders/decode.comp shaders/qwen4_ops.glsl shaders/qwen4_pool.glsl shaders/token_dispatch.glsl | build
+build/decode_qwen4_prompt.spv: shaders/decode.comp shaders/qwen4_ops.glsl shaders/qwen4_pool.glsl shaders/mrope.glsl shaders/token_dispatch.glsl | build
 	glslc --target-env=vulkan1.3 -DQWEN4 -DPROMPT -O $< -o $@
 
 build/qwen4_attention_prompt.spv: shaders/attention_tile.comp shaders/token_dispatch.glsl | build
@@ -183,7 +183,7 @@ build/qwen4_iq4_matrix_prompt.spv: shaders/qwen4_iq4_matrix_prompt.comp shaders/
 
 all: build/qwen4_pool_prompt.spv
 
-build/qwen4_pool_prompt.spv: shaders/qwen4_pool_prompt.comp shaders/qwen4_pool.glsl shaders/wave_sum64.glsl | build
+build/qwen4_pool_prompt.spv: shaders/qwen4_pool_prompt.comp shaders/qwen4_pool.glsl shaders/mrope.glsl shaders/wave_sum64.glsl | build
 	glslc --target-env=vulkan1.3 -O $< -o $@
 
 all: build/qwen4_routed16_prompt.spv
@@ -246,7 +246,7 @@ build/decode_qwen4.spv build/decode_qwen4_prompt.spv build/qwen4_attention.spv b
 
 # Wide Qwen4 graphs use a shared storage descriptor for transient word arrays.
 # The head, drafter and smaller graphs use the original shaders.
-build/decode_qwen4_prompt_strided.spv: shaders/decode.comp shaders/qwen4_ops.glsl shaders/qwen4_pool.glsl shaders/token_dispatch.glsl | build
+build/decode_qwen4_prompt_strided.spv: shaders/decode.comp shaders/qwen4_ops.glsl shaders/qwen4_pool.glsl shaders/mrope.glsl shaders/token_dispatch.glsl | build
 	glslc --target-env=vulkan1.3 -DQWEN4 -DPROMPT -DSTRIDED -O $< -o $@
 build/attention_tile_prompt_strided.spv: shaders/attention_tile.comp shaders/token_dispatch.glsl | build
 	glslc --target-env=vulkan1.3 -DPROMPT -DSTRIDED -O $< -o $@

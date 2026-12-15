@@ -170,12 +170,14 @@ module Citron
     def input_width = @emb * streams
     def extra_inputs
       inputs = @ple_input ? [[@ple_input,@emb]] : []
+      inputs << [@rope_input,6] if @rope_input
       inputs << [@penalty_input,Sampling::HISTORY] if @penalty_input
       inputs << [@reasoning_input,1] if @reasoning_input
       inputs
     end
     def relocate_extra_inputs(resolve)
       @ple_input = resolve.call(@ple_input) if @ple_input
+      @rope_input = resolve.call(@rope_input) if @rope_input
       @penalty_input = resolve.call(@penalty_input) if @penalty_input
       @reasoning_input = resolve.call(@reasoning_input) if @reasoning_input
     end
@@ -239,8 +241,8 @@ module Citron
     QWEN4_FIELDS = {
       8=>[1,2,3], 21=>[1,3], 22=>[1,2,3], 23=>[1,2,3,4], 24=>[1,2,3],
       25=>[2,3], 26=>[1,2,3,4,7], 27=>[1,2,3,4], 28=>[1,2,3,6],
-      29=>[1,4], 30=>[1,3,4], 31=>[1,2,3,4], 32=>[1,2], 33=>[1,2,3,7], 34=>[1,7,8], 36=>[1,2], 41=>[1,3], 42=>[1,2],
-      43=>[1,3,4], 44=>[1,3,4], 45=>[1,4,13]
+      29=>[1,4,10], 30=>[1,3,4], 31=>[1,2,3,4], 32=>[1,2], 33=>[1,2,3,7], 34=>[1,7,8], 36=>[1,2], 41=>[1,3], 42=>[1,2],
+      43=>[1,3,4], 44=>[1,3,4], 45=>[1,4,10,13]
     }.freeze
     def token_fields(op) = QWEN4_FIELDS.fetch(op) { super }
     def serial_op?(op) = op == 28 || op == 29 || op == 34 || super
@@ -354,7 +356,7 @@ module Citron
         return
       end
       if kernel.zero? && args.first == 29 && args[13].zero? && first.zero? && count >= 32 && count % 4 == 0
-        params = args[1,8]+[count]
+        params = args[1,8]+[count,args[10]]
         @prompt_dispatches << [prompt_kernel('qwen4_pool_prompt'),params.pack('L*').ljust(64,"\0"),count/4,1]
         return
       end
@@ -808,12 +810,12 @@ module Citron
       k = matrix('indexer.k_proj', x)
       query = alloc(width*heads)
       record(0, heads, 5, q, weight('indexer.q_norm.weight').first, query, width, width,
-             meta('rope.dimension_count'), @position, @eps, bits(meta('rope.freq_base')))
+             meta('rope.dimension_count'), @position, @eps, bits(meta('rope.freq_base')), rope_rows)
       pooled = reserve(blocks*width/2)
       @kv_layout << [pooled,width/2,pool]
       ring = state(pool*width)
       record(0, 1, 29, k, ring, pooled, @position, weight('indexer.k_norm.weight').first,
-             @eps, meta('rope.dimension_count'), bits(meta('rope.freq_base')))
+             @eps, meta('rope.dimension_count'), bits(meta('rope.freq_base')), 0, rope_rows)
       key_op = @dispatches.last
       # Verification rows build their rings in parallel (op 45).
       row_unit(key_op, key_op) do |stride, rows|
@@ -1190,16 +1192,37 @@ module Citron
       [@main.gather_packed(packed,@copies),@shard.gather_packed(rows)]
     end
 
-    def write_inputs(active,ids)
+    # ids occupy slots start...start+ids.size. Image rows (id <|image_pad|>)
+    # take their trunk input from the image's embeddings instead of the token
+    # table, copied into every residual stream; PLE still hashes the id.
+    def write_inputs(active,ids,start: 0,media: [])
       packed,rows = ple_rows(ids)
       graph,_,arena = active.first
       # A decode window can touch sixteen unrelated PLE rows per token.
       prefetch = ids.size <= 8
       @main.gather_packed(packed,@copies,prefetch:prefetch) { |bytes| arena.pointer(graph.input*4,bytes) }
+      write_images(arena,graph.input,start,ids.size,media) unless media.empty?
       active.each do |g,_,dst|
         @shard.gather_packed(rows,prefetch:prefetch) { |bytes| dst.pointer(g.ple_input*4,bytes) } if g.ple_input
       end
     end
+
+    def write_images(arena,input,start,count,media)
+      width = @embedding.dims.first*4
+      stride = width*@copies
+      stop = start+count
+      media.each do |m|
+        first,last = [m.slot,start].max,[m.slot+m.rows,stop].min
+        next if first >= last
+        data = m.embeddings
+        raise ArgumentError, "image at slot #{m.slot} has no embeddings" unless data
+        raise ArgumentError, "image at slot #{m.slot} has the wrong embedding size" unless data.bytesize == m.rows*width
+        rows = String.new(capacity: (last-first)*stride, encoding: Encoding::BINARY)
+        (first-m.slot...last-m.slot).each { |i| rows << data.byteslice(i*width,width)*@copies }
+        arena[input*4+(first-start)*stride,rows.bytesize] = rows
+      end
+    end
+    private :write_images
 
     def ple_rows(ids)
       raise RangeError, 'invalid token ID' unless ids.all? { |id| id.between?(0,@embedding.dims.last-1) }

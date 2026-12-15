@@ -6,7 +6,7 @@ module Citron
   # Single-sequence text decode. Each instance records a consecutive group of layers.
   class Graph
     KERNELS = %w[decode attention_tile prepare].freeze
-    attr_reader :input, :output, :position, :checkpoints, :ctx
+    attr_reader :input, :output, :position, :rope_input, :checkpoints, :ctx
     attr_writer :storage_bytes
     protected attr_reader :weights
 
@@ -120,6 +120,7 @@ module Citron
         end
         arena[@table_offset*4, @tables.bytesize] = @tables
         @zero.each { |offset, n| arena[offset * 4, n * 4] = "\0" * (n * 4) }
+        clear_rope_rows(arena)
         if resident
           Compute.check(@owner ? Compute.upload_region(ctx,@owner.ctx,@region_start*4) : Compute.upload(ctx))
           ranges = [[@position,@batch]] + extra_inputs.map { |addr,n| [addr,n*@batch] }
@@ -131,6 +132,7 @@ module Citron
             ranges << @kv_scratch
           end
           arena = Compute::TransferArena.new(ctx,ranges + extra_transfer_ranges + (lifetime ? @zero : []))
+          clear_rope_rows(arena)
           if previous
             Compute.link(ctx, previous.first, @input * 4, previous.last * 4, input_width * 4)
           else
@@ -161,6 +163,13 @@ module Citron
         Compute.record_state_transfers(ctx, @zero) if lifetime
         yield ctx, arena, name
       end
+    end
+
+    # Host inputs of a prompt or decode window: one KV slot per row and,
+    # for groups with attention, the rows' packed M-RoPE deltas (MRoPE).
+    def write_rows(arena, slots, rope)
+      arena[@position*4,slots.bytesize] = slots
+      arena[@rope_input*4,rope.bytesize] = rope if @rope_input
     end
 
     def gpu_times(ctx)
@@ -259,6 +268,15 @@ module Citron
     def attention_selection(_x) = [0, @position, @capacity]
 
     def bits(x) = [x].pack('e').unpack1('L<')
+
+    # Six signed words per row (MRoPE): the row's own (t,h,w) deltas against
+    # its slot and those of its indexer pool's first member. Rows that are
+    # never written read zero deltas, i.e. 1-D RoPE at the slot.
+    def rope_rows = @rope_input ||= alloc(6)
+
+    def clear_rope_rows(arena)
+      arena[@rope_input*4,24*@batch] = "\0" * (24*@batch) if @rope_input
+    end
 
     def reserve(words)
       offset = @words
@@ -368,7 +386,7 @@ module Citron
       qrot, krot = [[qg, 2*dim, heads, 'q'], [k, dim, kvheads, 'k']].map do |vec, stride, n, name|
         y = alloc(dim * n)
         record(0, n, 5, vec, weight("attn_#{name}_norm.weight").first, y, stride, dim,
-               meta('rope.dimension_count'), @position, @eps, bits(meta('rope.freq_base')))
+               meta('rope.dimension_count'), @position, @eps, bits(meta('rope.freq_base')), rope_rows)
         y
       end
       blocks = kvheads * dim / 32

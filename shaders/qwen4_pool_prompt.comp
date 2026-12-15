@@ -4,7 +4,7 @@
 layout(local_size_x=64) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(push_constant) uniform Params {
-    uint input_key,state,output_key,position,norm,eps,rope,freq,count;
+    uint input_key,state,output_key,position,norm,eps,rope,freq,count,rope_rows;
 } p;
 uint lane=gl_LocalInvocationIndex;
 shared float scratch[64],pooled_dims[128];
@@ -26,7 +26,8 @@ void main() {
         precise float v=0.25*(a+b+c+readf(p.input_key+end*128+i));
         pooled_dims[i]=v; ss+=v*v;
     }
-    write_pool(ss,pos,p.output_key,p.norm,p.eps,p.rope,p.freq);
+    uvec3 shift=p.rope_rows==0u ? uvec3(0u) : uvec3(w[p.rope_rows+end*6u+3u],w[p.rope_rows+end*6u+4u],w[p.rope_rows+end*6u+5u]);
+    write_pool(ss,pos,uvec3(pos-3u)+shift,p.output_key,p.norm,p.eps,p.rope,p.freq);
     // Only group zero ever reads the incoming partial pool. It publishes
     // the last four raw keys for a later batch or scalar replay.
     if(gl_WorkGroupID.x==0){

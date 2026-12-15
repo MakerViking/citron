@@ -52,6 +52,7 @@ Install the following:
 - Ruby with its development headers, and Rake;
 - CMake, GNU Make, and C and C++ compilers with OpenMP;
 - the Vulkan headers and loader, `glslc` and SPIR-V Tools;
+- libwebp and pkg-config, for WebP image input;
 - Git LFS and `unzip`;
 - the Ruby `webrick` gem, which the chat UI needs.
 

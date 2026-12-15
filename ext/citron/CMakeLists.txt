@@ -10,16 +10,23 @@ set(llama_src "${root}/deps/llama.cpp")
 set(BUILD_SHARED_LIBS OFF)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(GGML_BACKEND_DL OFF)
+# libmtmd (the CPU vision encoder) is built standalone, without llama-common. Its video support
+# would shell out to the ffmpeg binary (WebP included), so it stays off: Citron decodes WebP itself.
+set(LLAMA_BUILD_MTMD ON CACHE BOOL "" FORCE)
+set(MTMD_VIDEO OFF CACHE BOOL "" FORCE)
 add_subdirectory("${llama_src}" llama EXCLUDE_FROM_ALL)
 find_package(Vulkan REQUIRED)
 find_package(OpenMP REQUIRED COMPONENTS C)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(WEBP REQUIRED IMPORTED_TARGET libwebpdecoder)
 
-add_library(citron_native MODULE bindings.c compute.c weights.c vocab.c
+add_library(citron_native MODULE bindings.c compute.c weights.c vocab.c vision.c
     "${root}/src/compute.c" "${root}/src/compact.c" "${root}/src/weights.c")
 set_target_properties(citron_native PROPERTIES LINKER_LANGUAGE CXX)
 target_include_directories(citron_native PRIVATE "${root}/src" "${llama_src}/ggml/src"
-    "${RUBY_HEADER_DIR}" "${RUBY_ARCH_HEADER_DIR}")
-target_link_libraries(citron_native PRIVATE llama ggml Vulkan::Vulkan OpenMP::OpenMP_C)
+    "${llama_src}/vendor" "${RUBY_HEADER_DIR}" "${RUBY_ARCH_HEADER_DIR}")
+target_link_libraries(citron_native PRIVATE llama ggml mtmd vendor::hash PkgConfig::WEBP
+    Vulkan::Vulkan OpenMP::OpenMP_C)
 set_target_properties(citron_native PROPERTIES PREFIX "" SUFFIX ".${RUBY_DLEXT}"
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")

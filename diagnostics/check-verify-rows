@@ -17,7 +17,7 @@
 # and gated (the normalized, gated core that feeds ssm_out), and conv (the
 # causal convolution output).
 #
-# --media-embeddings FILE:NX:NY (repeatable) replaces each <__image__> in the
+# --media-embeddings FILE:NX:NY (repeatable) replaces each <__media__> in the
 # prompt with an image span (bin/citron's diagnostic format), so the rows after
 # an image, whose indexer pools may start inside it, are checked too.
 #
@@ -38,7 +38,7 @@ parser = OptionParser.new do |opts|
   opts.on('--context-size N', Integer, 'Context capacity in tokens (default 8192)') { |n| capacity = n }
   opts.on('--widths LIST', 'Verification widths, 2 to 8 (default all)') { |s| widths = s.split(',').map { |w| Integer(w) } }
   opts.on('--tap POINT', TAPS, "Probe in each layer: #{TAPS.join(', ')}") { |t| tap = t }
-  opts.on('--media-embeddings FILE:NX:NY', 'Image embeddings for the next <__image__> in the prompt') do |v|
+  opts.on('--media-embeddings FILE:NX:NY', 'Image embeddings for the next <__media__> in the prompt') do |v|
     file, nx, ny = v.match(/\A(.+):([0-9]+):([0-9]+)\z/)&.captures
     raise OptionParser::InvalidArgument, 'expected FILE:NX:NY' unless file
     images << [file, nx.to_i, ny.to_i]
@@ -123,7 +123,7 @@ model = Citron::GGUF.new(path)
 vocab = Citron::Vocab.open(path)
 begin
   text = File.binread(prompt)
-  ids, media = images.empty? ? [Citron::Vocab.tokens(vocab, text), []] : Citron::Generation.image_prompt(vocab, text, images)
+  ids, media = images.empty? ? [Citron::Vocab.tokens(vocab, text), []] : Citron::Generation.image_prompt(vocab, text, images, width: model.metadata.fetch("qwen4exp.embedding_length"))
   suffix = Citron::Vocab.tokens(vocab, "HTTP/2 flow control applies to both stream and connection windows. " * 8)
 ensure
   Citron::Vocab.close(vocab)

@@ -104,27 +104,36 @@ class ImagesTest < Minitest::Test
     assert_equal [0, 2], [zero.size, zero.misses]
   end
 
-  def test_cli_prompt_places_images
+  def test_cli_prompt_places_images_without_encoding
     vision = VisionSupport::Vision.new(4)
-    files = [VisionSupport.image(2, 2, 'one'), VisionSupport.image(1, 3, 'two')].map do |bytes|
-      file = Tempfile.new(['image', '.png']).tap { |f| f.binmode.write(bytes); f.flush }
+    images = [VisionSupport.image(2, 2, 'one'), VisionSupport.image(1, 3, 'two')].each_with_index.map do |bytes, i|
+      Images.image(bytes, i + 1, vision)
     end
-    paths = files.map(&:path)
     Citron::Vocab.stub(:tokens, ->(_, s) { VisionSupport.tokens(s) }) do
       plain = Citron::Sampling.new(reasoning: 'off')
-      ids, media = Images.cli_prompt(nil, 'Hi', plain, paths, vision, 4)
+      ids, media = Images.cli_prompt(nil, 'Hi', plain, images)
       expected = "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\n" \
                  "<|vision_start|>#{'<|image_pad|>' * 4}<|vision_end|><|vision_start|>#{'<|image_pad|>' * 3}<|vision_end|>" \
                  "Hi<|im_end|>\n<|im_start|>assistant\n<think></think>"
       assert_equal VisionSupport.tokens(expected), ids
-      assert_equal [16 * 4, 3 * 16], media.map { |m| m.embeddings.bytesize }
-      ids, media = Images.cli_prompt(nil, "A<__media__>B<__media__>", plain, paths, vision, 4)
+      # Layouts only: the caller checks the context before anything is encoded.
+      assert_equal [nil, nil], media.map(&:embeddings)
+      assert_equal [0, 2], [vision.encodes, vision.layouts]
+      ids, media = Images.cli_prompt(nil, "A<__media__>B<__media__>", plain, images)
       assert_equal [ids.index(Citron::IMAGE_PAD), ids.rindex(Citron::IMAGE_PAD) - 2], media.map(&:slot)
       raw = Citron::Sampling.new
-      assert_match(/one <__media__> marker per --image/, error { Images.cli_prompt(nil, 'Hi', raw, paths, vision, 4) })
-      assert_match(/1 <__media__> markers for 2 images/, error { Images.cli_prompt(nil, 'A<__media__>', plain, paths, vision, 4) })
+      assert_match(/one <__media__> marker per image/, error { Images.cli_prompt(nil, 'Hi', raw, images) })
+      assert_match(/1 <__media__> markers for 2 images/, error { Images.cli_prompt(nil, 'A<__media__>', plain, images) })
     end
+  end
+
+  def test_embedding_file
+    file = Tempfile.new(['embd', '.f32']).tap { |f| f.binmode.write([6, 4].pack('l<2') + Array.new(24, 1.5).pack('e*')); f.flush }
+    image, rows = Images.embedding_file(file.path, 3, 2, 1, 4)
+    assert_equal [3, 2, 96], [image.nx, image.ny, rows.bytesize]
+    assert_equal Digest::SHA256.file(file.path).hexdigest, image.digest
+    assert_match(/expected 2x2 rows of 4 floats/, error { Images.embedding_file(file.path, 2, 2, 1, 4) })
   ensure
-    files&.each(&:close!)
+    file&.close!
   end
 end

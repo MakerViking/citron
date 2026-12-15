@@ -160,24 +160,36 @@ module Citron
       [File.realpath(path), stat.size, stat.mtime.to_r, MIN_TOKENS, MAX_TOKENS].freeze
     end
 
-    # Images for the stdin CLI: one <__media__> marker per --image in the prompt
+    # Images for the stdin CLI: one <__media__> marker per image in the prompt
     # text, or none, in which case the markers go before the text of a plain
-    # prompt (as llama-mtmd-cli does). Returns [ids, media] with embeddings.
-    def cli_prompt(vocab, text, sampling, files, vision, width)
-      images = files.each_with_index.map { |file, i| image(File.binread(file), i + 1, vision) }
+    # prompt (as llama-mtmd-cli does). images are Image structs (from #image,
+    # so their grids come from the encoder's #layout and nothing is encoded
+    # yet). Returns [ids, media] without embeddings: the caller checks the
+    # context first and encodes later.
+    def cli_prompt(vocab, text, sampling, images)
       count = text.b.scan(CLI_MARKER).size
       if count.zero?
         unless sampling.reasoning && !text.start_with?('<|im_start|>')
-          raise ArgumentError, "a raw or preformatted prompt needs one #{CLI_MARKER} marker per --image"
+          raise ArgumentError, "a raw or preformatted prompt needs one #{CLI_MARKER} marker per image"
         end
         text = CLI_MARKER * images.size + text.b
       elsif count != images.size
         raise ArgumentError, "the prompt has #{count} #{CLI_MARKER} markers for #{images.size} images"
       end
       mark = marker
-      ids, media = tokenize(vocab, sampling.format_prompt(text.b.gsub(CLI_MARKER, framed(mark))), mark, images)
-      media.zip(images) { |m, img| m.embeddings = encode(vision, img, width) }
-      [ids, media]
+      tokenize(vocab, sampling.format_prompt(text.b.gsub(CLI_MARKER, framed(mark))), mark, images)
+    end
+
+    # Precomputed embeddings (diagnostic --media-embeddings) in the golden
+    # format: int32 rows, int32 width, float32 rows x width. Returns
+    # [Image, embeddings]; the digest is the SHA-256 of the file.
+    def embedding_file(path, nx, ny, number, width)
+      data = File.binread(path)
+      rows, columns = data.unpack('l<2')
+      unless rows == nx * ny && columns == width && data.bytesize == 8 + rows * width * 4
+        raise ArgumentError, "#{path}: expected #{nx}x#{ny} rows of #{width} floats"
+      end
+      [Image.new(nil, Digest::SHA256.hexdigest(data), nx, ny, number), data.byteslice(8..).freeze]
     end
 
     # Least-recently-used encoder outputs in host RAM, bounded by a byte budget.

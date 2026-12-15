@@ -155,8 +155,9 @@ module Citron
       def signature(slot) = @media.select { |m| m.slot < slot }.map { |m| [m.slot, m.nx, m.ny, m.digest] }
 
       # Validate the images that overlap slots start...start+ids.size against
-      # the ids, and require embeddings for the rows written there.
-      def check(ids, start, width: 2048)
+      # the ids, and require embeddings for the rows written there (unless
+      # embeddings is false: a structural check before the images are encoded).
+      def check(ids, start, width: 2048, embeddings: true)
         stop = start + ids.size
         @media.each_with_index do |m, j|
           first, last = [@starts[j], start].max, [@ends[j], stop].min
@@ -170,6 +171,7 @@ module Citron
           if @ends[j] < stop && ids[@ends[j] - start] != VISION_END
             raise ArgumentError, "image at slot #{m.slot} is not followed by <|vision_end|>"
           end
+          next unless embeddings
           raise ArgumentError, "image at slot #{m.slot} has no embeddings" unless m.embeddings
           unless m.embeddings.bytesize == m.rows * width * 4
             raise ArgumentError, "image at slot #{m.slot} has #{m.embeddings.bytesize} embedding bytes, expected #{m.rows * width * 4}"

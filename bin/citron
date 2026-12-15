@@ -78,7 +78,8 @@ parser = OptionParser.new do |opts|
   opts.on('--dflash2-confidence P', Float, 'Draft confidence cutoff (default 0.35)') { |v| generation_options[:dflash2_confidence] = v }
   opts.on('--dflash2-width N', Integer, 'Draft block width including anchor: 2, 4 or 8 (default 8)') { |v| generation_options[:dflash2_width] = v }
   opts.on('--[no-]dflash2-adaptive', 'Adaptive verification (default on for greedy, off for sampling)') { |v| generation_options[:dflash2_adaptive] = v }
-  opts.on('--image FILE', 'Attach an image (repeatable, needs --mmproj); one <__media__> per image in the prompt places them, else they precede it') do |file|
+  opts.on('--image FILE', 'Attach an image (repeatable, needs --mmproj). Each <__media__> in stdin takes the next image;',
+          'a plain prompt without markers gets them before its text (as llama-mtmd-cli)') do |file|
     images << file
   end
   opts.on('--raw-prompt', 'Complete stdin verbatim (default off, preformatted chat prompts are preserved)') { generation_options[:raw_prompt] = true }
@@ -86,7 +87,7 @@ parser = OptionParser.new do |opts|
   opts.separator ''
   opts.separator 'Diagnostic options'
   opts.on('--media-embeddings FILE:NX:NY', 'Insert precomputed image embeddings (int32 rows, int32 2048, float32 data) for an NX x NY',
-          'merged grid at the next <__image__> marker in stdin (repeatable, in marker order)') do |v|
+          'merged grid instead of encoding an --image; placed like --image, at <__media__> (repeatable)') do |v|
     match = /\A(.+):([0-9]+):([0-9]+)\z/.match(v)
     raise OptionParser::InvalidArgument, 'expected FILE:NX:NY' unless match
     nx, ny = match[2].to_i, match[3].to_i
@@ -115,6 +116,7 @@ begin
   else
     abort 'Server options require --listen' unless server_options.empty?
     abort '--image requires --mmproj' if !images.empty? && !mmproj
+    abort '--image and --media-embeddings cannot be combined' if !images.empty? && generation_options[:media_embeddings]
     images.each { |file| abort "image file not found: #{file}" unless File.file?(file) }
     require_relative '../lib/citron'
     image_options = images.empty? ? {} : {images: images, mmproj: mmproj}

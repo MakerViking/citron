@@ -214,6 +214,36 @@ class VisionTest < Minitest::Test
     assert_equal 12, vision.encode(fixture('pattern.png')).rows
   end
 
+  # A minimal GGUF v3 file with the given u32 metadata and f32 tensors of one element each.
+  def gguf(path, u32: {}, tensors: [])
+    str = ->(s) { [s.bytesize].pack('Q<') + s.b }
+    out = 'GGUF'.b + [3, tensors.size, u32.size].pack('L<Q<Q<')
+    u32.each { |key, value| out << str.(key) << [4, value].pack('L<L<') }
+    tensors.each_with_index { |name, i| out << str.(name) << [1, 1, 0, i * 32].pack('L<Q<L<Q<') }
+    out << ("\0" * (-out.bytesize % 32))
+    tensors.size.times { out << [0.0].pack('e') << ("\0" * 28) }
+    File.binwrite(path, out)
+  end
+
+  def test_rejects_projectors_with_deepstack_rows
+    require 'tmpdir'
+    Dir.mktmpdir do |dir|
+      path = File.join(dir, 'deepstack.gguf')
+      gguf(path, u32: { 'clip.vision.projection_dim' => 2048 }, tensors: ['v.deepstack.0.fc1.weight'])
+      error = assert_raises(ArgumentError) { Citron::Vision.new(path, threads: 1) }
+      assert_match(/deepstack/, error.message)
+      gguf(path, u32: { 'clip.vision.projection_dim' => 2048 }, tensors: ['v.blk.0.attn_q.weight'])
+      assert_raises(IOError) { Citron::Vision.new(path, threads: 1) } # passes the check, then mtmd refuses it
+    end
+  end
+
+  def test_digest_is_a_plain_hex_string
+    media = vision.encode(fixture('pattern.webp'))
+    assert_equal Encoding::US_ASCII, media.digest.encoding
+    assert_match(/\A\h{64}\z/, media.digest)
+    assert_equal Encoding::US_ASCII, vision.preprocess(fixture('pattern.png'))[3].encoding
+  end
+
   def test_concurrent_encodes_are_serialized
     bytes = fixture('pattern.png')
     results = 4.times.map { Thread.new { vision.encode(bytes).embeddings } }.map(&:value)

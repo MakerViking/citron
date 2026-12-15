@@ -29,6 +29,7 @@
 
 #include "bindings.h"
 #include <ruby/thread.h>
+#include <ruby/util.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdatomic.h>
@@ -70,7 +71,7 @@ typedef struct {
 static VALUE context_class;
 
 // ---------------------------------------------------------------------------------------------
-// Logging: libmtmd is chatty at INFO. Keep warnings and errors unless CITRON_VISION_LOG is set.
+// Logging: libmtmd is chatty at INFO and WARN. Keep only errors unless CITRON_VISION_LOG is set.
 
 static int log_verbose = -1;
 
@@ -363,17 +364,29 @@ static VALUE vision_initialize(VALUE self, VALUE path, VALUE threads, VALUE min_
     // so read the projector's own metadata; Vision checks it against the text model's 2048.
     struct gguf_init_params gp = {.no_alloc = true, .ctx = NULL};
     struct gguf_context *g = gguf_init_from_file(file, gp);
+    // A Qwen3-VL deepstack projector emits rows of projection_dim * (1 + deepstack layers), so
+    // projection_dim would not be the row size: reject it rather than slice its rows wrongly.
+    int deepstack = 0;
     if (g) {
         int64_t key = gguf_find_key(g, "clip.vision.projection_dim");
         if (key >= 0 && gguf_get_kv_type(g, key) == GGUF_TYPE_UINT32) v->n_embd = (int)gguf_get_val_u32(g, key);
+        for (int64_t i = 0; i < gguf_get_n_tensors(g); ++i)
+            if (strncmp(gguf_get_tensor_name(g, i), "v.deepstack.", 12) == 0) deepstack = 1;
         gguf_free(g);
     }
     if (v->n_embd <= 0) {
         close_vision(v);
         rb_raise(rb_eIOError, "%s is not a vision projector (no clip.vision.projection_dim)", file);
     }
-    OpenJob job = {v, file};
+    if (deepstack) {
+        close_vision(v);
+        rb_raise(rb_eArgError, "%s has deepstack layers, which Qwen4 does not use", file);
+    }
+    // The path is read without the GVL, so it must not be a Ruby string another thread can change.
+    char *copy = ruby_strdup(file);
+    OpenJob job = {v, copy};
     rb_thread_call_without_gvl(open_without_gvl, &job, NULL, NULL);
+    ruby_xfree(copy);
     RB_GC_GUARD(path);
     if (!v->ctx) {
         close_vision(v);
@@ -457,6 +470,7 @@ static VALUE vision_mtmd_grid(VALUE self, VALUE width, VALUE height) {
     Vision *v = open_vision(self);
     int w = NUM2INT(width), h = NUM2INT(height), nx, ny;
     if (w <= 0 || h <= 0 || w > MAX_IMAGE_SIDE || h > MAX_IMAGE_SIDE) rb_raise(rb_eArgError, "invalid image size");
+    if (atomic_load(&v->busy)) rb_raise(rb_eRuntimeError, "vision context is busy (calls must be serialized)");
     placeholder_grid(v, w, h, &nx, &ny);
     return rb_ary_new_from_args(2, INT2NUM(nx), INT2NUM(ny));
 }
@@ -588,7 +602,7 @@ static VALUE run_job(VALUE arg) {
     rb_thread_call_without_gvl(encode_without_gvl, job, NULL, NULL);
     if (job->error_kind)
         rb_raise(job->error_kind == KIND_ARGUMENT ? rb_eArgError : rb_eRuntimeError, "%s", job->message);
-    VALUE digest = rb_str_new(job->digest, 64);
+    VALUE digest = rb_usascii_str_new(job->digest, 64);
     if (job->preprocess) {
         VALUE pixels = rb_str_new((const char *)v->pixels, (long)v->pixel_bytes);
         return rb_ary_new_from_args(4, pixels, INT2NUM(job->nx), INT2NUM(job->ny), digest);

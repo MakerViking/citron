@@ -264,6 +264,20 @@ class ServerTest < Minitest::Test
     assert_match(/remote image URLs are not supported/, JSON.parse(body).dig('error','message'))
     status, body = request({messages: [{role: 'user', content: 'a <|image_pad|> b'}]})
     assert_equal [400, 'message contains a reserved vision token'], [status, JSON.parse(body).dig('error','message')]
+    # Raw prompts carry no images either, with or without an mmproj.
+    [true, false].each do |stream|
+      %w[<|vision_start|><|image_pad|><|vision_end|> <|video_pad|> <|vision_pad|>].each do |token|
+        status, body = request({prompt: "<|im_start|>user\n#{token}What is this?<|im_end|>\n", stream: stream}, '/v1/completions')
+        assert_equal 400, status
+        assert_match(/prompt contains a reserved vision token/, JSON.parse(body).dig('error','message'))
+      end
+    end
+    @server.instance_variable_set(:@vision, nil)
+    status, = request({prompt: 'x <|image_pad|>'}, '/v1/completions')
+    assert_equal 400, status
+    status, = request({prompt: '<|im_start|>user\nHi<|im_end|>\n'}, '/v1/completions', pieces: ['ok'])
+    assert_equal 200, status
+    enable_vision
     @server.instance_variable_set(:@capacity, 10)
     status, body = request(image_message(VisionSupport.image(3, 3)))
     assert_equal [400, 'prompt has 13 tokens with a context size of 10'], [status, JSON.parse(body).dig('error','message')]

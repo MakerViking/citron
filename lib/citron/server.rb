@@ -251,6 +251,12 @@ module Citron
       else
         text = data['prompt']
         raise ArgumentError, 'expected a nonempty text prompt' unless text.is_a?(String) && !text.empty?
+        # A raw prompt carries no images, so image rows there would be text
+        # embeddings the model reads as a picture (CONTRACT 7: client text with
+        # vision tokens is rejected). Images go through chat completions.
+        if text.match?(Images::VISION_TOKENS)
+          raise ArgumentError, 'prompt contains a reserved vision token (send images as image_url parts to /v1/chat/completions)'
+        end
         ids, media, images = Vocab.tokens(@vocab, text), [], []
       end
       room = @capacity - ids.length

@@ -56,4 +56,22 @@ class VerifierMediaTest < Minitest::Test
     v.prefill([], media: media)
     assert_equal ['X'], v.media.map(&:digest)
   end
+
+  # The engine keeps no references to the embeddings of written images (the
+  # embedding cache may have evicted them), and never mutates the caller's list.
+  def test_prefill_drops_written_image_embeddings
+    ids, media = prompt
+    rows = 'e'.b * (12 * 2048 * 4)
+    media = [Citron::Media.new(**media.first.to_h, embeddings: rows)]
+    v = verifier(ids)
+    v.media = media.map { |m| Citron::Media.new(**m.to_h, embeddings: nil) }
+    v.prefill([], media: media)
+    assert_nil v.media.first.embeddings
+    assert_equal ['X'], v.media.map(&:digest)
+    assert_same rows, media.first.embeddings
+    # An image at or after the position keeps its rows until they are written.
+    early = verifier(ids.first(3))
+    early.prefill([], media: media)
+    assert_same rows, early.media.first.embeddings
+  end
 end

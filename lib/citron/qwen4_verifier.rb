@@ -360,6 +360,9 @@ module Citron
       end
     ensure
       @prefilling = false
+      # Later rows never read the written images' embeddings (a rewind into
+      # an image needs a new prefill with them), so drop the references.
+      @layout = @layout.written(@position)
     end
 
     def accumulate_prefill_times(sums)

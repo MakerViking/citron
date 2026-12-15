@@ -151,25 +151,39 @@ module Citron
       # The images that start before a slot (a rewound or restored sequence).
       def before(slot) = Layout.new(@media.select { |m| m.slot < slot })
 
+      # The same layout without the embeddings of images that end at or before
+      # a slot: their rows are written, and the caller's list (or the
+      # embedding cache) owns the data, so a live sequence need not pin it.
+      def written(slot)
+        return self unless @media.any? { |m| m.embeddings && m.slot + m.rows <= slot }
+        Layout.new(@media.map { |m| m.embeddings && m.slot + m.rows <= slot ? Media.new(**m.to_h, embeddings: nil) : m })
+      end
+
       # Identity of the images before a slot, to compare two sequences.
       def signature(slot) = @media.select { |m| m.slot < slot }.map { |m| [m.slot, m.nx, m.ny, m.digest] }
 
       # Validate the images that overlap slots start...start+ids.size against
       # the ids, and require embeddings for the rows written there (unless
       # embeddings is false: a structural check before the images are encoded).
+      # The framing tokens are checked by whichever window holds them, so an
+      # image that starts or ends exactly at a window boundary is still framed.
       def check(ids, start, width: 2048, embeddings: true)
         stop = start + ids.size
+        window = start...stop
         @media.each_with_index do |m, j|
+          if @starts[j].zero? && window.cover?(0)
+            raise ArgumentError, "image at slot #{m.slot} does not follow <|vision_start|>"
+          end
+          if window.cover?(@starts[j] - 1) && ids[@starts[j] - 1 - start] != VISION_START
+            raise ArgumentError, "image at slot #{m.slot} does not follow <|vision_start|>"
+          end
+          if window.cover?(@ends[j]) && ids[@ends[j] - start] != VISION_END
+            raise ArgumentError, "image at slot #{m.slot} is not followed by <|vision_end|>"
+          end
           first, last = [@starts[j], start].max, [@ends[j], stop].min
           next if first >= last
           unless ids[(first - start)...(last - start)].all?(IMAGE_PAD)
             raise ArgumentError, "image at slot #{m.slot} does not match <|image_pad|> ids"
-          end
-          if @starts[j].zero? || (@starts[j] > start && ids[@starts[j] - start - 1] != VISION_START)
-            raise ArgumentError, "image at slot #{m.slot} does not follow <|vision_start|>"
-          end
-          if @ends[j] < stop && ids[@ends[j] - start] != VISION_END
-            raise ArgumentError, "image at slot #{m.slot} is not followed by <|vision_end|>"
           end
           next unless embeddings
           raise ArgumentError, "image at slot #{m.slot} has no embeddings" unless m.embeddings

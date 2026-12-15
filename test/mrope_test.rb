@@ -86,6 +86,25 @@ class MRoPETest < Minitest::Test
     Citron::MRoPE::Layout.new([image(2, 2, 2)]).check([2, 3], 7)
   end
 
+  # An image that starts or ends exactly at a window boundary has its framing
+  # token in the neighbouring window, which must check it.
+  def test_check_framing_at_window_boundaries
+    emb = "\0".b * (4 * 2048 * 4)
+    ids = [1, Citron::VISION_START, PAD, PAD, PAD, PAD, Citron::VISION_END, 2]
+    layout = Citron::MRoPE::Layout.new([image(2, 2, 2, embeddings: emb)])
+    [1, 2, 6, 7].each { |cut| layout.check(ids[0, cut], 0).check(ids[cut..], cut) }
+    bad_start = ids.dup.tap { |x| x[1] = 5 }
+    bad_end = ids.dup.tap { |x| x[6] = 5 }
+    assert_raises(ArgumentError) { layout.check(bad_start[0, 2], 0) }
+    assert_raises(ArgumentError) { layout.check(bad_start[1..], 1) }
+    assert_raises(ArgumentError) { layout.check(bad_end[0, 6], 0).check(bad_end[6..], 6) }
+    assert_raises(ArgumentError) { layout.check(bad_end[6, 1], 6) }
+    # Chunks of one row: every framing token is still checked.
+    assert_raises(ArgumentError) { bad_start.each_with_index { |id, i| layout.check([id], i) } }
+    assert_raises(ArgumentError) { bad_end.each_with_index { |id, i| layout.check([id], i) } }
+    ids.each_with_index { |id, i| layout.check([id], i) }
+  end
+
   def test_before_and_signature
     layout = Citron::MRoPE::Layout.new([image(2, 2, 2), image(10, 3, 1)])
     assert_equal [[2, 2, 2, 'd2']], layout.signature(10)

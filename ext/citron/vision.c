@@ -1,16 +1,29 @@
 // CPU vision encoder: Qwen4 mmproj through libmtmd (design (a) in runs/vision).
 //
-// Decoding: PNG, JPEG, GIF (first frame) and BMP go through libmtmd's own stb decoder
-// (mtmd_helper_bitmap_init_from_buf), which is exactly what llama.cpp does. WebP goes through
-// libwebp (WebPDecodeRGB), because libmtmd can only decode WebP with an ffmpeg subprocess.
-// Alpha is dropped, never composited, in both paths.
+// Decoding: PNG, JPEG, GIF (first frame) and BMP go through a private copy of the same
+// stb_image (v2.34, deps/llama.cpp/vendor) that libmtmd's helper uses, called exactly as
+// mtmd_helper_bitmap_init_from_buf calls it (stbi_load_from_memory, 3 channels), so the pixels
+// are identical to llama.cpp's. The private copy adds two guards that stb lacks: every
+// allocation of one decode counts against a budget derived from the header's dimensions (a
+// small PNG whose zlib stream inflates to gigabytes fails instead), and a JPEG may hold at most
+// MAX_JPEG_SCANS scans (each progressive scan is a full pass over its component, so thousands
+// of tiny scans would take minutes). WebP goes through libwebp (WebPDecodeRGB), because libmtmd
+// can only decode WebP with an ffmpeg subprocess. Alpha is dropped, never composited, in both
+// paths.
 //
 // Layout: the merged token grid (nx, ny) comes from the image header alone, with a float32 copy
 // of mtmd's img_tool::calc_size_preserved_ratio. Every encode asserts that mtmd's own grid equals
 // that prediction, so the prompt's slot count can never disagree with the embedding rows.
 
-// A private copy of stb_image, used only for header parsing (stbi_info_from_memory). It is
-// static, so it cannot clash with the stb inside libmtmd's helper.
+// A private copy of stb_image for header parsing and decoding. It is static, so it cannot clash
+// with the stb inside libmtmd's helper. Its allocations go through a per-thread budget.
+#include <stddef.h>
+static void *budget_malloc(size_t size);
+static void *budget_realloc(void *ptr, size_t size);
+static void budget_free(void *ptr);
+#define STBI_MALLOC(sz) budget_malloc(sz)
+#define STBI_REALLOC(p, newsz) budget_realloc(p, newsz)
+#define STBI_FREE(p) budget_free(p)
 #define STB_IMAGE_STATIC
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_ONLY_PNG
@@ -49,6 +62,74 @@
 #define MAX_IMAGE_BYTES (20L * 1024 * 1024)
 #define MAX_IMAGE_SIDE 16384
 #define MAX_IMAGE_PIXELS 50000000LL
+
+// Scans per JPEG, counted as FF DA pairs in the file (an upper bound on the scans stb decodes:
+// every scan it reads starts at its own FF DA). Ordinary progressive files have about 10.
+#define MAX_JPEG_SCANS 256
+
+// ---------------------------------------------------------------------------------------------
+// stb allocation budget. Each block carries its size in a header, so the live total is exact.
+// The budget is per thread: decodes run on the calling thread (without the GVL), and header
+// parsing may run on several request threads at once. Outside a decode the small default
+// covers stbi_info, which allocates at most a JPEG or GIF decoder state (tens of KiB).
+
+#define DEFAULT_STB_BUDGET ((size_t)16 << 20)
+
+typedef struct {
+    size_t limit, live, peak;
+} Budget;
+
+static _Thread_local Budget stb_budget;
+
+typedef union {
+    size_t size;
+    max_align_t align;
+} BlockHeader;
+
+static void *budget_malloc(size_t size) {
+    size_t limit = stb_budget.limit ? stb_budget.limit : DEFAULT_STB_BUDGET;
+    if (stb_budget.live > limit || size > limit - stb_budget.live) return NULL;
+    BlockHeader *h = malloc(sizeof(BlockHeader) + size);
+    if (!h) return NULL;
+    h->size = size;
+    stb_budget.live += size;
+    if (stb_budget.live > stb_budget.peak) stb_budget.peak = stb_budget.live;
+    return h + 1;
+}
+
+static void budget_free(void *ptr) {
+    if (!ptr) return;
+    BlockHeader *h = (BlockHeader *)ptr - 1;
+    stb_budget.live -= h->size;
+    free(h);
+}
+
+static void *budget_realloc(void *ptr, size_t size) {
+    if (!ptr) return budget_malloc(size);
+    BlockHeader *h = (BlockHeader *)ptr - 1;
+    size_t old = h->size;
+    size_t limit = stb_budget.limit ? stb_budget.limit : DEFAULT_STB_BUDGET;
+    size_t others = stb_budget.live - old;
+    if (others > limit || size > limit - others) return NULL;  // stb keeps (and later frees) ptr
+    BlockHeader *grown = realloc(h, sizeof(BlockHeader) + size);
+    if (!grown) return NULL;
+    grown->size = size;
+    stb_budget.live = others + size;
+    if (stb_budget.live > stb_budget.peak) stb_budget.peak = stb_budget.live;
+    return grown + 1;
+}
+
+// The most an honest decode of a w x h image needs at once, with room to spare. The worst case
+// is an interlaced 16-bit RGBA PNG, measured at 28 bytes per pixel: stb sizes the inflate buffer
+// for a non-interlaced image (8 bytes per pixel), so the Adam7 passes' extra filter bytes make
+// it double to 16; then the 8-byte final image and the largest pass (4) are live with it. Before
+// that, the concatenated IDAT data (under twice the file, from doubling) is live with the
+// inflate buffer. JPEG (coefficients and samples for up to 4 components, about 16 bytes per
+// pixel), GIF (about 12) and BMP need less.
+#define DECODE_BYTES_PER_PIXEL 40
+static size_t decode_budget(size_t file_bytes, int width, int height) {
+    return 2 * file_bytes + (size_t)DECODE_BYTES_PER_PIXEL * (size_t)width * (size_t)height + DEFAULT_STB_BUDGET;
+}
 
 // Qwen3-VL geometry: 16 px patches, 2x2 merge, so one LLM token covers 32x32 pixels.
 #define ALIGN 32
@@ -144,6 +225,30 @@ static int sniff(const unsigned char *p, size_t n, enum format *format) {
     return 1;
 }
 
+// An upper bound on the scans stb would decode: the FF DA pairs anywhere in the file. stb finds
+// every scan through a DA marker byte after one or more FF (entropy-coded data stuffs FF as
+// FF 00), and its decode reads the file front to back once (its format test only reads the SOI
+// marker before rewinding), so each scan it decodes has its own FF DA. Payload bytes in other
+// segments can only add to the count.
+static long jpeg_scans(const unsigned char *p, size_t n) {
+    long scans = 0;
+    const unsigned char *end = p + n, *q = p;
+    while (q + 1 < end && (q = memchr(q, 0xFF, (size_t)(end - q - 1))) != NULL) {
+        if (q[1] == 0xDA) ++scans;
+        ++q;
+    }
+    return scans;
+}
+
+static mtmd_bitmap *decode_stb(const unsigned char *bytes, size_t length, Header header, size_t *peak);
+
+// Why the last decode_stb on this thread failed, for the client.
+static const char *decode_failure(void) {
+    const char *reason = stbi_failure_reason();
+    if (reason && strcmp(reason, "outofmem") == 0) return "it needs too much memory for its size";
+    return reason ? reason : "unknown error";
+}
+
 // bytes must already be a String (callers run StringValue on their own variable).
 static Header read_header(VALUE bytes) {
     const unsigned char *p = (const unsigned char *)RSTRING_PTR(bytes);
@@ -163,6 +268,11 @@ static Header read_header(VALUE bytes) {
     }
     if (!ok || h.width <= 0 || h.height <= 0)
         rb_raise(rb_eArgError, "invalid %s image: unreadable header", format_names[h.format]);
+    if (h.format == FORMAT_JPEG) {
+        long scans = jpeg_scans(p, (size_t)n);
+        if (scans > MAX_JPEG_SCANS)
+            rb_raise(rb_eArgError, "jpeg image has %ld scans; the limit is %d", scans, MAX_JPEG_SCANS);
+    }
     if (h.width > MAX_IMAGE_SIDE || h.height > MAX_IMAGE_SIDE)
         rb_raise(rb_eArgError, "image is %dx%d px; the limit is %d px per side", h.width, h.height, MAX_IMAGE_SIDE);
     if ((long long)h.width * h.height > MAX_IMAGE_PIXELS)
@@ -193,6 +303,24 @@ static VALUE vision_info(VALUE self, VALUE bytes) {
     StringValue(bytes);
     Header h = read_header(bytes);
     return rb_ary_new_from_args(3, ID2SYM(rb_intern(format_names[h.format])), INT2NUM(h.width), INT2NUM(h.height));
+}
+
+// Citron::Vision.decode_stats(bytes) -> [width, height, peak, budget] (tests): decodes a png,
+// jpeg, gif or bmp exactly as an encode does and reports its allocation peak and budget.
+// Raises ArgumentError when the decode fails, as an encode would.
+static VALUE vision_decode_stats(VALUE self, VALUE bytes) {
+    (void)self;
+    StringValue(bytes);
+    Header h = read_header(bytes);
+    if (h.format == FORMAT_WEBP) rb_raise(rb_eArgError, "webp is decoded by libwebp, without a budget");
+    size_t peak = 0, length = (size_t)RSTRING_LEN(bytes);
+    mtmd_bitmap *bitmap = decode_stb((const unsigned char *)RSTRING_PTR(bytes), length, h, &peak);
+    if (!bitmap) rb_raise(rb_eArgError, "%s image could not be decoded (%s)", format_names[h.format], decode_failure());
+    int w = (int)mtmd_bitmap_get_nx(bitmap), ht = (int)mtmd_bitmap_get_ny(bitmap);
+    mtmd_bitmap_free(bitmap);
+    RB_GC_GUARD(bytes);
+    return rb_ary_new_from_args(4, INT2NUM(w), INT2NUM(ht), SIZET2NUM(peak),
+                                SIZET2NUM(decode_budget(length, h.width, h.height)));
 }
 
 // Citron::Vision.grid_for_size(width, height, min_tokens, max_tokens) -> [nx, ny] (tests, tools).
@@ -490,6 +618,7 @@ typedef struct {
     int nx, ny;
     size_t n_tokens;
     char digest[65];
+    size_t decode_peak;
     const float *embeddings;
     int error_kind;
     char message[256];
@@ -509,6 +638,20 @@ static void sha256_hex(const unsigned char *bytes, size_t length, char out[65]) 
     for (int i = 0; i < 32; ++i) snprintf(out + 2 * i, 3, "%02x", digest[i]);
 }
 
+// stbi_load_from_memory under the header's budget, into an mtmd bitmap (NULL if the image
+// cannot be decoded; stbi_failure_reason says why). *peak gets the most bytes live at once.
+static mtmd_bitmap *decode_stb(const unsigned char *bytes, size_t length, Header header, size_t *peak) {
+    Budget saved = stb_budget;
+    stb_budget = (Budget){decode_budget(length, header.width, header.height), 0, 0};
+    int w = 0, h = 0, channels = 0;
+    stbi_uc *rgb = stbi_load_from_memory(bytes, (int)length, &w, &h, &channels, 3);
+    mtmd_bitmap *bitmap = rgb ? mtmd_bitmap_init((uint32_t)w, (uint32_t)h, rgb) : NULL;
+    stbi_image_free(rgb);
+    *peak = stb_budget.peak;
+    stb_budget = saved;
+    return bitmap;
+}
+
 static mtmd_bitmap *decode(Job *job) {
     mtmd_bitmap *bitmap = NULL;
     if (job->header.format == FORMAT_WEBP) {
@@ -523,22 +666,16 @@ static mtmd_bitmap *decode(Job *job) {
         sha256_hex(job->bytes, job->length, job->digest);
         mtmd_bitmap_set_id(bitmap, job->digest);
     } else {
-        // libmtmd's stb path; it also sets the id to the SHA-256 of the file bytes.
-        struct mtmd_helper_bitmap_wrapper w =
-            mtmd_helper_bitmap_init_from_buf(job->v->ctx, job->bytes, job->length, false, mtmd_helper_init_opt_default());
-        bitmap = w.bitmap;
-        if (!bitmap || mtmd_bitmap_is_audio(bitmap)) {
-            if (bitmap) mtmd_bitmap_free(bitmap);
-            fail(job, KIND_ARGUMENT, "%s image could not be decoded", format_names[job->header.format]);
+        // The call mtmd_helper_bitmap_init_from_buf makes, on the private (budgeted) stb, and the
+        // same id: the SHA-256 of the file bytes.
+        bitmap = decode_stb(job->bytes, job->length, job->header, &job->decode_peak);
+        if (!bitmap) {
+            fail(job, KIND_ARGUMENT, "%s image could not be decoded (%s)", format_names[job->header.format],
+                 decode_failure());
             return NULL;
         }
-        const char *id = mtmd_bitmap_get_id(bitmap);
-        if (!id || strlen(id) != 64) {
-            mtmd_bitmap_free(bitmap);
-            fail(job, KIND_RUNTIME, "mtmd did not set the image digest");
-            return NULL;
-        }
-        memcpy(job->digest, id, 65);
+        sha256_hex(job->bytes, job->length, job->digest);
+        mtmd_bitmap_set_id(bitmap, job->digest);
     }
     if ((int)mtmd_bitmap_get_nx(bitmap) != job->header.width || (int)mtmd_bitmap_get_ny(bitmap) != job->header.height) {
         fail(job, KIND_ARGUMENT, "%s image decodes to %ux%u px but its header says %dx%d",
@@ -649,6 +786,31 @@ static VALUE vision_encode(VALUE self, VALUE bytes) { return start_job(self, byt
 // #preprocess(bytes) -> [pixels (f32 planar [3][32*ny][32*nx]), nx, ny, digest]
 static VALUE vision_preprocess(VALUE self, VALUE bytes) { return start_job(self, bytes, 1); }
 
+// #same_decode_as_mtmd?(bytes) (tests): whether the private decode of a png, jpeg, gif or bmp
+// gives the same pixels and id as libmtmd's helper (llama.cpp's decode), which has no budget.
+static VALUE vision_same_decode_as_mtmd(VALUE self, VALUE bytes) {
+    Vision *v = open_vision(self);
+    StringValue(bytes);
+    Header h = read_header(bytes);
+    if (h.format == FORMAT_WEBP) rb_raise(rb_eArgError, "webp does not go through stb");
+    const unsigned char *p = (const unsigned char *)RSTRING_PTR(bytes);
+    size_t length = (size_t)RSTRING_LEN(bytes), peak;
+    mtmd_bitmap *ours = decode_stb(p, length, h, &peak);
+    struct mtmd_helper_bitmap_wrapper theirs =
+        mtmd_helper_bitmap_init_from_buf(v->ctx, p, length, false, mtmd_helper_init_opt_default());
+    char digest[65];
+    sha256_hex(p, length, digest);
+    int same = ours && theirs.bitmap && mtmd_bitmap_get_nx(ours) == mtmd_bitmap_get_nx(theirs.bitmap) &&
+               mtmd_bitmap_get_ny(ours) == mtmd_bitmap_get_ny(theirs.bitmap) &&
+               mtmd_bitmap_get_n_bytes(ours) == mtmd_bitmap_get_n_bytes(theirs.bitmap) &&
+               memcmp(mtmd_bitmap_get_data(ours), mtmd_bitmap_get_data(theirs.bitmap), mtmd_bitmap_get_n_bytes(ours)) == 0 &&
+               mtmd_bitmap_get_id(theirs.bitmap) && strcmp(mtmd_bitmap_get_id(theirs.bitmap), digest) == 0;
+    if (ours) mtmd_bitmap_free(ours);
+    if (theirs.bitmap) mtmd_bitmap_free(theirs.bitmap);
+    RB_GC_GUARD(bytes);
+    return same ? Qtrue : Qfalse;
+}
+
 static VALUE vision_close(VALUE self) {
     Vision *v = get_vision(self);
     if (atomic_load(&v->busy)) rb_raise(rb_eRuntimeError, "vision context is busy");
@@ -667,12 +829,16 @@ void citron_init_vision(VALUE citron) {
     rb_define_singleton_method(vision, "grid", vision_grid, 3);
     rb_define_singleton_method(vision, "grid_for_size", vision_grid_for_size, 4);
     rb_define_singleton_method(vision, "info", vision_info, 1);
+    rb_define_singleton_method(vision, "decode_stats", vision_decode_stats, 1);
+    rb_define_const(vision, "MAX_JPEG_SCANS", INT2NUM(MAX_JPEG_SCANS));
+    rb_define_const(vision, "DECODE_BYTES_PER_PIXEL", INT2NUM(DECODE_BYTES_PER_PIXEL));
     context_class = rb_define_class_under(vision, "Context", rb_cObject);
     rb_define_alloc_func(context_class, vision_alloc);
     rb_define_method(context_class, "initialize", vision_initialize, 4);
     rb_define_method(context_class, "encode", vision_encode, 1);
     rb_define_method(context_class, "preprocess", vision_preprocess, 1);
     rb_define_method(context_class, "mtmd_grid", vision_mtmd_grid, 2);
+    rb_define_method(context_class, "same_decode_as_mtmd?", vision_same_decode_as_mtmd, 1);
     rb_define_method(context_class, "embedding_size", vision_embedding_size, 0);
     rb_define_method(context_class, "threads", vision_threads, 0);
     rb_define_method(context_class, "close", vision_close, 0);

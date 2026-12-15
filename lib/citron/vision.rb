@@ -70,6 +70,10 @@ module Citron
     # mtmd's own grid for a width x height image (placeholder bitmap, no pixels). For tests.
     def mtmd_grid(width, height) = @mutex.synchronize { @context.mtmd_grid(width, height) }
 
+    # Whether Citron's guarded decode equals libmtmd's (llama.cpp's) for png, jpeg, gif or bmp
+    # bytes: same pixels and id. For tests.
+    def same_decode_as_mtmd?(bytes) = @mutex.synchronize { @context.same_decode_as_mtmd?(bytes) }
+
     def embedding_size = @context.embedding_size
 
     def close = @mutex.synchronize { @context.close }

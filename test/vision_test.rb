@@ -117,7 +117,80 @@ class VisionTest < Minitest::Test
     assert_raises(TypeError) { Citron::Vision.info(nil) }
   end
 
+  # A 64x64 RGB PNG whose IDAT inflates to inflated bytes of zeros (a zlib bomb).
+  def png_bomb(inflated)
+    z = Zlib::Deflate.new(9)
+    data = String.new(encoding: Encoding::BINARY)
+    block = "\0".b * (1 << 20)
+    (inflated >> 20).times { data << z.deflate(block) }
+    data << z.finish
+    "\x89PNG\r\n\x1a\n".b + chunk('IHDR', [64, 64, 8, 2, 0, 0, 0].pack('NNC5')) + chunk('IDAT', data) + chunk('IEND', '')
+  end
+
+  # An Adam7-interlaced 16-bit RGBA PNG of one colour: the most memory stb needs per pixel.
+  def interlaced_rgba16(width, height)
+    pixel = [0x1234, 0x5678, 0x9abc, 0xdef0].pack('n4')
+    raw = String.new(encoding: Encoding::BINARY)
+    [[0, 0, 8, 8], [4, 0, 8, 8], [0, 4, 4, 8], [2, 0, 4, 4], [0, 2, 2, 4], [1, 0, 2, 2], [0, 1, 1, 2]].each do |x0, y0, dx, dy|
+      w = (width - x0 + dx - 1) / dx
+      h = (height - y0 + dy - 1) / dy
+      next if w <= 0 || h <= 0
+      raw << (("\0".b + pixel * w) * h)
+    end
+    "\x89PNG\r\n\x1a\n".b + chunk('IHDR', [width, height, 16, 6, 0, 0, 1].pack('NNC5')) +
+      chunk('IDAT', Zlib::Deflate.deflate(raw)) + chunk('IEND', '')
+  end
+
+  # The baseline fixture JPEG with its scan repeated until it has scans scans.
+  def jpeg_with_scans(scans)
+    jpeg = fixture('pattern.jpg')
+    sos = jpeg.index("\xFF\xDA".b)
+    eoi = jpeg.rindex("\xFF\xD9".b)
+    jpeg[0...sos] + jpeg[sos...eoi] * scans + jpeg[eoi..]
+  end
+
+  def test_png_decompression_bomb_fails_within_its_budget
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    error = assert_raises(ArgumentError) { Citron::Vision.decode_stats(png_bomb(64 << 20)) }
+    assert_match(/png image could not be decoded \(it needs too much memory for its size\)/, error.message)
+    assert_operator Process.clock_gettime(Process::CLOCK_MONOTONIC) - started, :<, 5
+    # An honest image of the same size decodes far below its budget.
+    w, h, peak, budget = Citron::Vision.decode_stats(png(64, 64) { |x, y| [x, y, 7] })
+    assert_equal [64, 64], [w, h]
+    assert_operator peak, :<, budget / 100
+  end
+
+  def test_worst_case_png_fits_the_per_pixel_budget
+    w, h, peak, = Citron::Vision.decode_stats(interlaced_rgba16(640, 480))
+    assert_equal [640, 480], [w, h]
+    assert_operator peak, :>, 20 * w * h # the case the constant is sized for
+    assert_operator peak, :<, 0.8 * Citron::Vision::DECODE_BYTES_PER_PIXEL * w * h
+  end
+
+  def test_jpeg_scan_count_is_limited_from_the_header
+    limit = Citron::Vision::MAX_JPEG_SCANS
+    ok = jpeg_with_scans(limit)
+    assert_equal [:jpeg, 70, 45], Citron::Vision.info(ok)
+    assert_equal [70, 45], Citron::Vision.decode_stats(ok).first(2)
+    error = assert_raises(ArgumentError) { Citron::Vision.info(jpeg_with_scans(limit + 1)) }
+    assert_match(/jpeg image has #{limit + 1} scans; the limit is #{limit}/, error.message)
+    assert_raises(ArgumentError) { Citron::Vision.grid(jpeg_with_scans(limit + 1), 8, 2116) }
+  end
+
   # --- encoder (needs the mmproj; CPU only) ---
+
+  # Citron decodes png, jpeg, gif and bmp with its own guarded copy of stb, which must give
+  # exactly llama.cpp's pixels.
+  def test_guarded_decode_equals_llama_cpp_decode
+    images = %w[pattern.png pattern-rgba.png pattern.jpg pattern.gif pattern.bmp animated.gif].map { |n| fixture(n) }
+    images << File.binread(TEST_JPEG) if File.file?(TEST_JPEG)
+    images << interlaced_rgba16(97, 61) << jpeg_with_scans(3) << png(5, 300) { |x, y| [x * 40, y % 256, 255 - y % 256] }
+    images.each_with_index { |bytes, i| assert vision.same_decode_as_mtmd?(bytes), "image #{i}" }
+    error = assert_raises(ArgumentError) { vision.encode(png_bomb(64 << 20)) }
+    assert_match(/too much memory/, error.message)
+    assert_raises(ArgumentError) { vision.preprocess(png_bomb(64 << 20)) }
+    assert_equal 12, vision.encode(fixture('pattern.png')).rows
+  end
 
   def test_encode_matches_the_llama_cpp_golden_bit_for_bit
     skip "no golden at #{GOLDEN}" unless File.file?(GOLDEN)

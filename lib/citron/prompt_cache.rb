@@ -18,7 +18,11 @@ module Citron
     Parked = Struct.new(:key, :tokens, :kv, :target, :draft, :checkpoints, :bytes, :media)
     attr_reader :cached_tokens
 
-    def initialize(model, vocab, capacity, draft: nil, looped: nil, langfix: false, gpu_index: nil, sessions: 4, ram_mib: 8192)
+    # encoder: the Citron::ImageEncoder (or nil). It is attached to every
+    # target graph this cache builds and detached before the graph is freed.
+    def initialize(model, vocab, capacity, draft: nil, looped: nil, langfix: false, gpu_index: nil, sessions: 4, ram_mib: 8192,
+                   encoder: nil)
+      @encoder = encoder
       @looped = Weights.loop_adapter(looped) if looped
       @langfix = langfix
       @session_limit, @budget = sessions, ram_mib*1024**2
@@ -34,6 +38,7 @@ module Citron
     end
 
     private def release_graph
+      @encoder&.detach if @lifetime
       @lifetime&.close
       @lifetime = @configuration = @target = @drafter = nil
       @checkpoints = {}
@@ -50,6 +55,7 @@ module Citron
       sampling = sampling.for_generation(@vocab, ids)
       bind(sampling,ids.size-1)
       boundary = ids.size - 1
+      media = with_backends(media)
       position = select_session(key,ids,media,boundary,reuse)
       unless position == @target.position
         target_state, draft_state = @checkpoints[position]
@@ -66,10 +72,13 @@ module Citron
       timings&.start_prompt(fresh, @cached_tokens)
       # The device holds a consistent prefix here, so an encoder failure keeps it.
       encoding = true
-      media.each_with_index do |m, i|
-        next if m.slot + m.rows <= position || m.embeddings
-        raise ArgumentError, 'image embeddings are unavailable' unless embed
-        m.embeddings = embed.(i)
+      # Every encode happens here: after any restore, before any prefill.
+      encoder_window do
+        media.each_with_index do |m, i|
+          next if m.slot + m.rows <= position || m.embeddings
+          raise ArgumentError, 'image embeddings are unavailable' unless embed
+          m.embeddings = embed.(i)
+        end
       end
       encoding = false
       @media = history
@@ -145,8 +154,25 @@ module Citron
         @target = target
         draft&.run(buffers:target.draft_buffers,lifetime:@lifetime) { |handle| @drafter = handle }
       end
+      if @encoder
+        parent, bytes = @target.workspace
+        @encoder.attach(parent: parent, workspace_bytes: bytes, lifetime: @lifetime, idle: @target.method(:idle?))
+      end
       @configuration = key
     end
+
+    # The GPU and CPU encoders agree only within tolerance, so an image's
+    # prompt-cache identity names the encoder that writes its rows: the digest
+    # becomes "<sha256>/<backend>". Reuse then stops at an image whose rows
+    # another encoder would write (see ImageEncoder#backend), and a restore
+    # inside an image never continues it with the other encoder's rows.
+    def with_backends(media)
+      return media unless @encoder
+      media.map { |m| Media.new(slot: m.slot, nx: m.nx, ny: m.ny, digest: "#{m.digest}/#{@encoder.backend(m.nx, m.ny)}",
+                                embeddings: m.embeddings) }
+    end
+
+    def encoder_window(&block) = @encoder ? @encoder.window(&block) : yield
 
     def reusable(tokens, history, checkpoints, ids, media, boundary)
       n = 0

@@ -90,6 +90,8 @@ class PromptCacheTest < Minitest::Test
       @tokens.concat(ids)
       yield n,ids.size if block_given?
     end
+    def workspace = [:parent_context, 1024]
+    def idle? = true
     def step(id)
       @calls << [:step, position, 1, @layout.signature(position+1)]
       @rows[position] = id
@@ -98,12 +100,37 @@ class PromptCacheTest < Minitest::Test
     end
   end
 
+  # Stands in for Citron::ImageEncoder: records attachments and whether the
+  # encoder window is open, and names a configurable backend.
+  class Encoder
+    attr_accessor :name
+    attr_reader :events
+    def initialize
+      @name, @events, @open = 'gpu:1024', [], false
+    end
+    def attach(parent:, workspace_bytes:, lifetime:, idle:)
+      @events << [:attach, parent, workspace_bytes]
+      @idle = idle
+    end
+    def detach = @events << [:detach]
+    def backend(_nx, _ny) = @name
+    def window
+      raise 'nested window' if @open
+      raise 'target busy' unless @idle.call
+      @open = true
+      yield
+    ensure
+      @open = false
+    end
+    def open? = @open
+  end
+
   def setup
     @sampling = Citron::Sampling.new
   end
 
-  def with_cache(sessions: 4, ram_mib: 8192, target: Target)
-    cache = Citron::PromptCache.new(nil,nil,32768,sessions:sessions,ram_mib:ram_mib)
+  def with_cache(sessions: 4, ram_mib: 8192, target: Target, encoder: nil)
+    cache = Citron::PromptCache.new(nil,nil,32768,sessions:sessions,ram_mib:ram_mib,encoder:encoder)
     open = ->(*, **, &ready) { ready.call(@target = target.new) }
     Citron::Qwen4Verifier.stub(:open, open) { yield cache }
   ensure
@@ -397,6 +424,45 @@ class PromptCacheTest < Minitest::Test
       end
       assert_equal ids.size-1, cache.cached_tokens
       assert_equal [:step, text.size-1, 1, []], @target.calls.last
+    end
+  end
+
+  # Every encode runs inside the encoder window, before the first prefill of
+  # the request, and the encoder follows the target graph's lifetime.
+  def test_encodes_precede_the_prefill_inside_the_encoder_window
+    encoder = Encoder.new
+    with_cache(target: MediaTarget, encoder: encoder) do |cache|
+      ids, a = image_prompt(10, [['A',2,2],['B',3,1]])
+      seen = []
+      embed = lambda do |i|
+        seen << [encoder.open?, @target.calls.count { |c| c[0] == :prefill }]
+        embeddings('AB'[i], [4,3][i])
+      end
+      warm_images(cache,ids,a,&embed)
+      assert_equal [[true,0],[true,0]], seen
+      assert_equal [[:attach,:parent_context,1024]], encoder.events
+      # A different sampling configuration rebuilds the graph: detach, attach.
+      @sampling = Citron::Sampling.new(temperature:0.5,top_k:4)
+      warm(cache,[1,2,3])
+      assert_equal [[:attach,:parent_context,1024],[:detach],[:attach,:parent_context,1024]], encoder.events
+    end
+    assert_equal [:detach], encoder.events.last
+  end
+
+  # The image identity names the encoder backend: rows from one encoder are
+  # never continued or reused under the other.
+  def test_image_identity_includes_the_encoder_backend
+    encoder = Encoder.new
+    with_cache(target: MediaTarget, encoder: encoder) do |cache|
+      ids, a = image_prompt(10, [['A',3,3]])
+      assert_equal 0,warm_images(cache,ids,a)
+      assert_equal ['A/gpu:1024'], @target.media.map(&:digest)
+      assert_equal ids.size-1,warm_images(cache,ids,a)
+      assert_empty @embedded
+      encoder.name = 'cpu'
+      assert_equal 0,warm_images(cache,ids,a)
+      assert_equal ['A'], @embedded
+      assert_equal ['A/cpu'], @target.media.map(&:digest)
     end
   end
 

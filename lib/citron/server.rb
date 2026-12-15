@@ -101,21 +101,23 @@ module Citron
       @embeddings = Images::EmbeddingCache.new(image_cache*1024**2)
       @embedding_width = @model.metadata.fetch('qwen4exp.embedding_length')
       if mmproj
-        @vision = Images.open_vision(mmproj, @model)
-        @vision_identity = Images.identity(mmproj)
+        require_relative 'image_encoder'
+        @vision = ImageEncoder.new(mmproj, @model)
+        @vision_identity = @vision.identity
       end
       @draft, @gpu_index = draft, gpu_index
       @vocab = Vocab.open(path)
       @end_thinking = Vocab.tokens(@vocab, '</think>').fetch(0)
       @tool_start, @tool_end = %w[<tool_call> </tool_call>].map { |s| Vocab.tokens(@vocab,s).fetch(0) }
-      @cache = PromptCache.new(@model,@vocab,@capacity,draft:draft,looped:looped,langfix:langfix,gpu_index:gpu_index,sessions:cache_sessions,ram_mib:cache_ram)
+      @cache = PromptCache.new(@model,@vocab,@capacity,draft:draft,looped:looped,langfix:langfix,gpu_index:gpu_index,sessions:cache_sessions,ram_mib:cache_ram,encoder:@vision)
       @slot = Mutex.new
       @created = Time.now.to_i
     end
 
     def close
-      @vision.close if @vision.respond_to?(:close)
+      # The cache detaches the encoder from its graph before freeing it.
       @cache.close
+      @vision.close if @vision.respond_to?(:close)
       Vocab.close(@vocab)
     end
 
@@ -179,13 +181,18 @@ module Citron
       body
     end
 
-    # Encoder output for one request image, through the embedding LRU.
+    # Encoder output for one request image, through the embedding LRU. The key
+    # names the backend (GPU or CPU, see ImageEncoder#backend), whose outputs
+    # differ within tolerance. Called by the prompt cache, inside the request
+    # lock, once the target graph is bound and before any prefill.
     def image_embeddings(image)
-      @embeddings.fetch([image.digest, *@vision_identity]) do
+      backend = @vision.backend(image.nx, image.ny)
+      @embeddings.fetch([image.digest, *@vision_identity, backend]) do
         start = Process.clock_gettime(Process::CLOCK_MONOTONIC)
         data = Images.encode(@vision, image, @embedding_width)
-        warn format('citron: encoded a %dx%d image grid (%d rows) in %.2f s', image.nx, image.ny, image.rows,
-                    Process.clock_gettime(Process::CLOCK_MONOTONIC) - start)
+        used = @vision.last_backend
+        warn format('citron: encoded a %dx%d image grid (%d rows) on the %s in %.3f s', image.nx, image.ny, image.rows,
+                    used.start_with?('gpu') ? 'GPU' : 'CPU', Process.clock_gettime(Process::CLOCK_MONOTONIC) - start)
         data
       end
     end

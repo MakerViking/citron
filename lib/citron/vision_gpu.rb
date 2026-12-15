@@ -184,8 +184,14 @@ module Citron
       false
     end
 
-    def fits?(nx, ny)
-      VisionGPU.plan(4*nx*ny, @workspace_bytes, rope_positions: 2*[nx, ny].max)
+    def fits?(nx, ny) = VisionGPU.fits?(nx, ny, @workspace_bytes, max_tokens: @max_tokens)
+
+    # Whether an nx x ny merged grid fits a workspace of workspace_bytes. A
+    # pure function of its arguments, so the encoder choice it drives is
+    # deterministic per image and configuration.
+    def self.fits?(nx, ny, workspace_bytes, max_tokens: 2116)
+      return false unless workspace_bytes&.positive? && nx*ny <= max_tokens
+      plan(4*nx*ny, workspace_bytes, rope_positions: 2*[nx, ny].max)
       true
     rescue CapacityError
       false

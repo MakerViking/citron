@@ -40,6 +40,9 @@ module VisionSupport
       grid(bytes)
     end
 
+    def backend(_nx, _ny) = 'cpu'
+    def last_backend = 'cpu'
+
     def encode(bytes)
       @encodes += 1
       nx, ny = @grid_override || grid(bytes)

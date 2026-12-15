@@ -35,31 +35,34 @@ uvec2 patch_xy(uint s) {
 }
 
 void stats() {
-    uint row = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
-    if (row >= p.n) return;
-    uint base = p.a + row * p.d;
-    // Kahan-compensated lane sums stand in for ggml_norm's double accumulators.
-    precise float sum = 0.0, carry = 0.0;
-    for (uint i = gl_SubgroupInvocationID; i < p.d; i += gl_SubgroupSize) {
-        precise float y = fb[WS].f[base + i] - carry;
-        precise float t = sum + y;
-        carry = (t - sum) - y;
-        sum = t;
-    }
-    precise float mean = (subgroupAdd(sum) - subgroupAdd(carry)) / float(p.d);
-    precise float sum2 = 0.0, carry2 = 0.0;
-    for (uint i = gl_SubgroupInvocationID; i < p.d; i += gl_SubgroupSize) {
-        precise float v = fb[WS].f[base + i] - mean;
-        precise float y = v * v - carry2;
-        precise float t = sum2 + y;
-        carry2 = (t - sum2) - y;
-        sum2 = t;
-    }
-    precise float variance = (subgroupAdd(sum2) - subgroupAdd(carry2)) / float(p.d);
-    precise float scale = 1.0 / sqrt(variance + uintBitsToFloat(p.e));
-    if (subgroupElect()) {
-        fb[WS].f[p.b + 2u * row] = mean;
-        fb[WS].f[p.b + 2u * row + 1u] = scale;
+    // One subgroup per row. The host dispatches ceil(n / 4) groups (four wave32
+    // subgroups each); the stride keeps every row covered at any subgroup size.
+    for (uint row = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID; row < p.n;
+         row += gl_NumWorkGroups.x * gl_NumSubgroups) {
+        uint base = p.a + row * p.d;
+        // Kahan-compensated lane sums stand in for ggml_norm's double accumulators.
+        precise float sum = 0.0, carry = 0.0;
+        for (uint i = gl_SubgroupInvocationID; i < p.d; i += gl_SubgroupSize) {
+            precise float y = fb[WS].f[base + i] - carry;
+            precise float t = sum + y;
+            carry = (t - sum) - y;
+            sum = t;
+        }
+        precise float mean = (subgroupAdd(sum) - subgroupAdd(carry)) / float(p.d);
+        precise float sum2 = 0.0, carry2 = 0.0;
+        for (uint i = gl_SubgroupInvocationID; i < p.d; i += gl_SubgroupSize) {
+            precise float v = fb[WS].f[base + i] - mean;
+            precise float y = v * v - carry2;
+            precise float t = sum2 + y;
+            carry2 = (t - sum2) - y;
+            sum2 = t;
+        }
+        precise float variance = (subgroupAdd(sum2) - subgroupAdd(carry2)) / float(p.d);
+        precise float scale = 1.0 / sqrt(variance + uintBitsToFloat(p.e));
+        if (subgroupElect()) {
+            fb[WS].f[p.b + 2u * row] = mean;
+            fb[WS].f[p.b + 2u * row + 1u] = scale;
+        }
     }
 }
 

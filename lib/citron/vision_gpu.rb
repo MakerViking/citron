@@ -19,10 +19,11 @@ module Citron
   #   N x N scores never exist.
   #
   # Input (#encode_pixels): the resized, normalized image as little-endian
-  # f32 [H'][W'][3] (interleaved RGB, row-major, H' = 32*ny, W' = 32*nx,
-  # value = (u8/255 - 0.5)/0.5), i.e. llama.cpp's inp_raw before its CHW
-  # transpose. Output: [nx*ny][2048] little-endian f32 rows in raster order,
-  # the same format as Citron::Vision#encode's embeddings.
+  # f32 [3][H'][W'] (planar RGB: channel, then row, then column; H' = 32*ny,
+  # W' = 32*nx; value = (u8/255 - 0.5)/0.5), i.e. llama.cpp's inp_raw and
+  # exactly what Citron::Vision#preprocess returns. Output: [nx*ny][2048]
+  # little-endian f32 rows in raster order, the same format as
+  # Citron::Vision#encode's embeddings.
   #
   # The encoder submits to the same queue as the text graphs and returns only
   # after vkQueueWaitIdle, holding the GVL throughout. Never call it while a
@@ -187,7 +188,8 @@ module Citron
       false
     end
 
-    # pixels: f32 [32*ny][32*nx][3] (see the class comment). Returns the
+    # pixels: f32 [3][32*ny][32*nx], as Citron::Vision#preprocess returns
+    # them (see the class comment). Returns the
     # [nx*ny][2048] f32 embeddings as a binary String.
     def encode_pixels(pixels, nx, ny, taps: nil)
       raise ArgumentError, 'grid must be at least 1x1' unless nx.positive? && ny.positive?
@@ -409,7 +411,7 @@ module Citron
       copy(@pixels_host, plan.pixels, n*3072)
       copy(@xcoord_host, plan.xcoord, gw*12)
       copy(@ycoord_host, plan.ycoord, gh*12)
-      ops('patches', PATCHES, plan.pixels/4, plan.im2col/4, 0, n, 32*nx, @mimic ? 1 : 0, gw)
+      ops('patches', PATCHES, plan.pixels/4, plan.im2col/4, 32*ny, n, 32*nx, @mimic ? 1 : 0, gw)
       patch_bias = plan.patch + 4*16*16*3*WIDTH
       table = patch_bias + 4*WIDTH
       gemm('patch_gemm', F32_W, a: plan.im2col, w: plan.patch, bias: patch_bias, c: plan.x, n: n, m: WIDTH, k: 768,

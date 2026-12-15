@@ -3,7 +3,8 @@
 # smart resize, Pillow bicubic, (u8/255 - 0.5)/0.5).
 # usage: python3 -I vision-pixels.py <decoded.rgb> <out.f32>
 # decoded.rgb: int32 width, int32 height, u8[height][width][3] (golden harness output).
-# out.f32: int32 nx, int32 ny (merged tokens), then f32[32*ny][32*nx][3].
+# out.f32: int32 nx, int32 ny (merged tokens), then f32[3][32*ny][32*nx] (planar, as
+# Citron::Vision#preprocess returns it).
 import sys, struct, math
 import numpy as np
 from PIL import Image
@@ -35,5 +36,5 @@ px = np.asarray(img).astype(np.float32)
 px = (px / np.float32(255.0) - np.float32(0.5)) / np.float32(0.5)
 with open(dst, 'wb') as fh:
     fh.write(struct.pack('2i', tw // 32, th // 32))
-    fh.write(np.ascontiguousarray(px, dtype=np.float32).tobytes())
+    fh.write(np.ascontiguousarray(px.transpose(2, 0, 1), dtype=np.float32).tobytes())
 print(f'{w}x{h} -> {tw}x{th}, {tw // 32}x{th // 32} tokens')

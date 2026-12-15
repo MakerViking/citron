@@ -16,7 +16,8 @@ layout(binding = 0, std430) buffer Ints { uint u[]; } ub[2];
 // STATS:    a = x, b = (mean, scale) pairs, n = rows, d = width, e = eps bits
 // ROPE:     a = qkv (rotated in place), n = tokens, d = span (heads * 72), e = heads, b = cos/sin table, g = gw
 // POSITION: a = x (+= interpolated table), b = 48x48 table, c = x coords, e = y coords, n = patches, g = gw
-// PATCHES:  a = pixels [H][W][3], b = destination [n][768], n = patches, g = gw, d = W, e = 1 to round to fp16
+// PATCHES:  a = pixels [3][H][W] (planar, llama.cpp's inp_raw), b = destination [n][768], c = H, n = patches,
+//           g = gw, d = W, e = 1 to round to fp16
 layout(push_constant) uniform Params { uint a, b, c, n, d, e, g; } p;
 
 // Round to the nearest fp16 value, ties to even (packHalf2x16 truncates on AMD).
@@ -109,7 +110,7 @@ void main() {
             uint s = t / 768u, k = t - s * 768u;
             uvec2 xy = patch_xy(s);
             uint c = k >> 8, ky = (k >> 4) & 15u, kx = k & 15u;
-            float value = fb[WS].f[p.a + ((xy.y * 16u + ky) * p.d + xy.x * 16u + kx) * 3u + c];
+            float value = fb[WS].f[p.a + (c * p.c + xy.y * 16u + ky) * p.d + xy.x * 16u + kx];
             if (p.e != 0u) value = half_round(value);
             fb[WS].f[p.b + t] = value;
         }

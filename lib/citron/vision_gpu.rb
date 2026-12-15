@@ -42,6 +42,8 @@ module Citron
     STATS, ROPE, POSITION, PATCHES = 0, 1, 2, 3
 
     # One copy per layer: these tensors, in this order, 16-byte aligned.
+    # (Splitting it so half a layer streams while the other half computes
+    # measured no gain at 768x768 or 1472x1472, so it stays one copy.)
     LAYER_TENSORS = %w[attn_qkv.weight attn_out.weight ffn_up.weight ffn_down.weight attn_qkv.bias attn_out.bias
                        ffn_up.bias ffn_down.bias ln1.weight ln1.bias ln2.weight ln2.bias].freeze
     MERGER_TENSORS = %w[mm.0.weight mm.2.weight mm.0.bias mm.2.bias v.post_ln.weight v.post_ln.bias].freeze

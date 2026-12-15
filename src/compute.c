@@ -406,7 +406,7 @@ int citron_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t le
         .dstSet = c->set, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &db};
     vkUpdateDescriptorSets(c->device, 1, &write, 0, NULL);
     if (workspace_bytes) {
-        if (parent && parent->workspace_bytes) {
+        if (parent) {
             if (parent->workspace_bytes != workspace_bytes) { rc = VK_ERROR_INITIALIZATION_FAILED; goto fail; }
             c->workspace = parent->workspace;
         } else {
@@ -716,8 +716,11 @@ void citron_copy_host(Compute *c, uint64_t host, uint64_t device, uint32_t bytes
                        VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
                        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
         vkCmdCopyBuffer(c->cmd, target, c->buffer, 1, &copy);
+        // Later dispatches and copies may overwrite the source range (a stage
+        // tap of the residual, say), so they also wait for this read.
         memory_barrier(c->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
-                       VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+                       VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                       VK_ACCESS_HOST_READ_BIT);
         return;
     }
     // Earlier dispatches may still read or write the slot being replaced.

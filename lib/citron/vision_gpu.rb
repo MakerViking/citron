@@ -13,7 +13,8 @@ module Citron
   #   29 MiB is copied by DMA into one device slot just before it runs.
   # - Activations and the weight slot live in the shared prefill workspace,
   #   which is idle between text schedules (every Citron submission waits for
-  #   the queue). Without a parent workspace the context allocates its own.
+  #   the queue). Only a standalone context (no parent) allocates its own;
+  #   a parent without a workspace is refused (see VisionGPU.usable?).
   # - The residual stream, LayerNorm statistics, GEMM accumulation, attention
   #   and softmax are fp32. The attention is tiled (online softmax), so the
   #   N x N scores never exist.
@@ -86,11 +87,13 @@ module Citron
 
     # parent: a context of the text graph that owns the shared prefill
     # workspace (any group of it), with workspace_bytes equal to that
-    # workspace's size. Without a parent, a standalone device and a dedicated
-    # workspace of workspace_bytes are created. max_tokens bounds the merged
-    # tokens per image (llama.cpp's default cap is 2116). mimic reproduces
-    # ggml-cpu's roundings (BF16 activations into BF16 matmuls, the fp16 GELU
-    # table, fp16 patches) for verification against its dumps.
+    # workspace's size; a parent without a workspace, or with one of another
+    # size, makes context creation fail. Without a parent, a standalone
+    # device and a dedicated workspace of workspace_bytes are created.
+    # max_tokens bounds the merged tokens per image (llama.cpp's default cap
+    # is 2116). mimic reproduces ggml-cpu's roundings (BF16 activations into
+    # BF16 matmuls, the fp16 GELU table, fp16 patches) for verification
+    # against its dumps.
     def initialize(mmproj_path, parent: nil, workspace_bytes:, gpu_index: nil, max_tokens: 2116, mimic: false,
                    profile: !!ENV['CITRON_PROFILE_VISION'], tap_bytes: 0, lifetime: nil)
       @mutex = Mutex.new

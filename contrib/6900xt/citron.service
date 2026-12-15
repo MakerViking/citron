@@ -1,0 +1,16 @@
+[Unit]
+Description=Citron (Qwen4-35B-A3B on the RX 6900 XT, OpenAI-compatible API on 127.0.0.1:8080)
+Documentation=https://github.com/MakerViking/citron/blob/rdna2-6900xt/README.md
+
+[Service]
+Type=simple
+WorkingDirectory=%h/Koding/projects/citron/src
+# MODEL and DRAFT are written by the `citron` fish function (citron start [stock|alt]).
+Environment=MODEL=/mnt/samsung970/models/qwen4-gsq/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
+Environment=DRAFT=/mnt/samsung970/models/qwen4-dflash2/Qwen4-35B-A3B-DFlash2-Q8_0.gguf
+EnvironmentFile=-%h/.config/citron/citron.env
+# gpu.sh takes the GPU lock, so a benchmark or test never shares the card with the server.
+ExecStart=%h/Koding/projects/citron/tools/gpu.sh /usr/bin/ruby bin/citron --listen 127.0.0.1:8080 --model ${MODEL} --draft ${DRAFT}
+# No automatic restart: a failed start usually means the VRAM is in use (a game), and retrying would fight it.
+Restart=no
+TimeoutStopSec=20

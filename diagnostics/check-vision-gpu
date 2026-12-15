@@ -3,20 +3,23 @@
 # its embeddings (and optional stage taps) for diagnostics/vision-compare.py.
 # Pixels come from diagnostics/vision-pixels.py. Run under tools/gpu.sh.
 #
-# Usage: check-vision-gpu [--mimic] [--taps a,b,..] [--runs N] [--workspace BYTES] MMPROJ PIXELS OUT_PREFIX
+# Usage: check-vision-gpu [--mimic] [--taps a,b,..] [--runs N] [--workspace BYTES] [--parent] MMPROJ PIXELS OUT_PREFIX
 #   --taps     patch_bias,inp_pos_emb,Qcur_rope-0,attn_out-0,layer_out-0,layer_out-1,layer_out-13,layer_out-26
 #   --workspace defaults to 144243712 (the shared prefill workspace at batch 1024, 16K context)
+#   --parent   borrow the workspace of a stand-in text context (as the server does) instead of owning one,
+#              and report the device VRAM usage (VK_EXT_memory_budget, whole device) around the encoder
 # Writes OUT_PREFIX.embd.f32 (int32 tokens, int32 2048, f32 rows) and OUT_PREFIX.<tap>.f32 (raw f32).
 $LOAD_PATH.unshift File.expand_path('../lib', __dir__)
 require 'optparse'
 require 'citron/vision_gpu'
 
-options = {mimic: false, taps: nil, runs: 2, workspace: 144_243_712}
+options = {mimic: false, taps: nil, runs: 2, workspace: 144_243_712, parent: false}
 OptionParser.new do |o|
   o.on('--mimic') { options[:mimic] = true }
   o.on('--taps LIST') { |v| options[:taps] = v.split(',') }
   o.on('--runs N', Integer) { |v| options[:runs] = v }
   o.on('--workspace BYTES', Integer) { |v| options[:workspace] = v }
+  o.on('--parent') { options[:parent] = true }
 end.parse!
 mmproj, pixels_path, out = ARGV
 abort 'usage: check-vision-gpu [options] MMPROJ PIXELS OUT_PREFIX' unless out
@@ -27,9 +30,21 @@ pixels = data.byteslice(8, data.bytesize - 8)
 n = 4 * nx * ny
 tap_bytes = options[:taps] ? (options[:taps].size + 2) * 4 * 1152 * n + 1024**2 : 0
 clock = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
+vram = -> { Citron::Compute.probe(nil).fetch(:vram_usage) / 1024.0**2 }
+parent = nil
+if options[:parent]
+  before = vram.()
+  spirv = File.binread(File.expand_path('../build/vit_ops.spv', __dir__))
+  parent = Citron::Compute.create(4096, spirv, nil, 0, 0, 0, options[:workspace], nil)
+  baseline = vram.()
+  warn format('VRAM in use: %.1f MiB before the stand-in text context, %.1f MiB with it (workspace %.1f MiB)',
+              before, baseline, options[:workspace] / 1024.0**2)
+end
 start = clock.()
-encoder = Citron::VisionGPU.new(mmproj, workspace_bytes: options[:workspace], mimic: options[:mimic], tap_bytes: tap_bytes)
+encoder = Citron::VisionGPU.new(mmproj, parent: parent, workspace_bytes: options[:workspace], mimic: options[:mimic],
+                                tap_bytes: tap_bytes)
 warn format('init %.3f s (weights in host memory)', clock.() - start)
+warn format('VRAM in use after init: %.1f MiB (%+.1f MiB)', vram.(), vram.() - baseline) if parent
 plan = Citron::VisionGPU.plan(n, options[:workspace], rope_positions: 2 * [nx, ny].max)
 warn format('grid %dx%d tokens, %d patches, %d heads per attention pass, FFN chunk %d, workspace peak %.1f MiB of %.1f MiB',
             nx, ny, n, plan.heads, plan.chunk, plan.bytes / 1024.0**2, options[:workspace] / 1024.0**2)
@@ -45,6 +60,7 @@ unless times.empty?
   times.sort_by { |_, ms| -ms }.each { |label, ms| warn format('  %-12s %9.3f ms %5.1f%%', label, ms, 100 * ms / total) }
   warn format('  %-12s %9.3f ms', 'total', total)
 end
+warn format('VRAM in use after encoding: %.1f MiB (%+.1f MiB)', vram.(), vram.() - baseline) if parent
 File.binwrite("#{out}.embd.f32", [nx * ny, 2048].pack('l<2') + embd)
 if options[:taps]
   taps = encoder.taps
@@ -53,3 +69,4 @@ if options[:taps]
   taps.each { |name, bytes| File.binwrite("#{out}.#{name}.f32", bytes) unless name.start_with?('Qcur_rope-0.') }
 end
 encoder.close
+Citron::Compute.free(parent) if parent

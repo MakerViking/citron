@@ -278,4 +278,22 @@ class ServerTest < Minitest::Test
     assert_equal 500, status
     assert_match(/image encoder produced a 2x3 grid; the layout predicted 3x2/, log)
   end
+
+  # The header passes #layout but the data does not decode: a client error, also
+  # after a stream has started (images are encoded inside the request lock).
+  def test_undecodable_image_is_a_client_error_when_streamed_too
+    enable_vision
+    @vision.define_singleton_method(:encode) { |_| raise ArgumentError, 'could not decode the image' }
+    good, bad = VisionSupport.image(1, 1, 'good'), VisionSupport.image(2, 1, 'bad')
+    status, body = request(image_message(good, bad))
+    assert_equal [400, 'image 1: could not decode the image'], [status, JSON.parse(body).dig('error','message')]
+    status, body = nil
+    _, log = capture_io { status, body = request(image_message(good, bad).merge(stream: true)) }
+    assert_equal 200, status
+    events = body.scan(/^data: (.*)$/).flatten
+    assert_equal '[DONE]', events.last
+    error = JSON.parse(events[-2]).fetch('error')
+    assert_equal ['invalid_request_error', 'image 1: could not decode the image'], [error['type'], error['message']]
+    assert_match(/image 1: could not decode the image/, log)
+  end
 end

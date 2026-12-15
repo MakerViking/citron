@@ -23,10 +23,15 @@ module Citron
     VISION_TOKENS = /<\|(?:vision_start|vision_end|vision_pad|image_pad|video_pad)\|>/
 
     # One image in render order: the encoded file bytes, the SHA-256 hex digest of
-    # those bytes and the merged grid predicted by Vision#layout.
-    Image = Struct.new(:bytes, :digest, :nx, :ny) do
+    # those bytes, the merged grid predicted by Vision#layout and its 1-based number
+    # in the request (for error messages).
+    Image = Struct.new(:bytes, :digest, :nx, :ny, :number) do
       def rows = nx * ny
     end
+
+    # The encoder rejected an image whose header passed #layout (corrupt data, for
+    # example). That is a client error even after a stream has started.
+    InvalidImage = Class.new(ArgumentError)
 
     module_function
 
@@ -83,7 +88,7 @@ module Citron
       end
       raise "image layout must be two positive integers, got #{[nx, ny].inspect}" unless
         [nx, ny].all? { |n| n.is_a?(Integer) && n.positive? }
-      Image.new(bytes, Digest::SHA256.hexdigest(bytes), nx, ny)
+      Image.new(bytes, Digest::SHA256.hexdigest(bytes), nx, ny, number)
     end
 
     # A per-request marker that client text cannot contain (128 random bits).
@@ -113,7 +118,11 @@ module Citron
     # Run the encoder and check its output against the predicted layout. A
     # mismatch is a server error, never a silent row misalignment.
     def encode(vision, image, width)
-      encoded = vision.encode(image.bytes)
+      encoded = begin
+        vision.encode(image.bytes)
+      rescue ArgumentError => e
+        raise InvalidImage, (image.number ? "image #{image.number}: #{e.message}" : e.message)
+      end
       unless [encoded.nx, encoded.ny] == [image.nx, image.ny]
         raise "image encoder produced a #{encoded.nx}x#{encoded.ny} grid; the layout predicted #{image.nx}x#{image.ny}"
       end

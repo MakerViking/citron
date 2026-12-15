@@ -304,6 +304,11 @@ module Citron
         socket.write("data: [DONE]\n\n")
       rescue Errno::EPIPE, Errno::ECONNRESET, IOError
         # Closing the browser stream unwinds the active GPU request.
+      rescue Images::InvalidImage => e
+        # Images are encoded after the headers went out; report the client's error.
+        warn "citron: #{e.message}"
+        send_event.call(error: {type: 'invalid_request_error', message: e.message})
+        socket.write("data: [DONE]\n\n")
       rescue StandardError => e
         warn "citron: #{e.full_message}"
         send_event.call(error: {type: 'server_error', message: 'Inference failed'})

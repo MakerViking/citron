@@ -80,6 +80,8 @@ class MRoPETest < Minitest::Test
     assert_raises(ArgumentError) { layout.check(ids.dup.tap { |x| x[3] = 5 }, 0) }
     assert_raises(ArgumentError) { layout.check(ids.dup.tap { |x| x[7] = PAD }, 0) }
     assert_raises(ArgumentError) { Citron::MRoPE::Layout.new([image(2, 2, 2), image(4, 1, 1)]) }
+    # An image at slot 0 has no room for <|vision_start|>.
+    assert_raises(ArgumentError) { Citron::MRoPE::Layout.new([image(0, 2, 2, embeddings: emb)]).check(ids[2..], 0) }
     # Images entirely before the window need no embeddings.
     Citron::MRoPE::Layout.new([image(2, 2, 2)]).check([2, 3], 7)
   end

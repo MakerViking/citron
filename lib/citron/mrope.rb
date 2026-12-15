@@ -164,7 +164,7 @@ module Citron
           unless ids[(first - start)...(last - start)].all?(IMAGE_PAD)
             raise ArgumentError, "image at slot #{m.slot} does not match <|image_pad|> ids"
           end
-          if @starts[j] > start && ids[@starts[j] - start - 1] != VISION_START
+          if @starts[j].zero? || (@starts[j] > start && ids[@starts[j] - start - 1] != VISION_START)
             raise ArgumentError, "image at slot #{m.slot} does not follow <|vision_start|>"
           end
           if @ends[j] < stop && ids[@ends[j] - start] != VISION_END

@@ -88,7 +88,9 @@ module Citron
       layout = MRoPE::Layout.new(media).check(ids, 0)
       unless layout.empty?
         MRoPE.check_model(model)
-        raise ArgumentError, 'the prompt must end with text' if layout.image?(ids.size-1)
+        # Every image lies inside the prompt and text follows it, so decode
+        # rows (which the ordinary path does not guard) are never image rows.
+        raise ArgumentError, 'images must lie inside the prompt, which must end with text' if layout.media.any? { |m| m.slot+m.rows >= ids.size }
       end
       if !draft && [dflash2_confidence, dflash2_width, dflash2_adaptive].any? { |value| !value.nil? }
         raise ArgumentError, 'DFlash2 options require --draft'

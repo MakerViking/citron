@@ -25,7 +25,7 @@ module Citron
   module MRoPE
     class Layout
       # The span keeps its real ids, so skip the <|image_pad|> check.
-      def check(_ids, _start, width: 2048) = self
+      def check(_ids, _start, width: 2048, embeddings: true) = self
     end
   end
 end

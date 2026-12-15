@@ -71,6 +71,8 @@ module Citron
 
     UI_DIRS = %w[deps/llama.cpp/ui/apps/chat/dist build/citron-ui/dist].map { |p| File.expand_path("../../#{p}", __dir__) }.freeze
     SAMPLE_FIELDS = %w[temperature reasoning_temperature top_k top_p min_p presence_penalty repetition_penalty].freeze
+    MAX_BODY = 64 * 1024**2
+    BodyTooLarge = Class.new(StandardError)
 
     def self.listen(path, host: '127.0.0.1', port: 8080, **options)
       ui = UI_DIRS.find { |dir| File.file?(File.join(dir, 'index.html')) }
@@ -86,7 +88,7 @@ module Citron
     end
 
     def initialize(path, context_size:, draft: nil, looped: nil, langfix: false, gpu_index: nil, cache_sessions: 4, cache_ram: 8192,
-                   reasoning: Sampling::DEFAULT_EFFORT, seed: draft ? 42 : 1, max_output_tokens: nil, **sampling_options)
+                   mmproj: nil, image_cache: 256, reasoning: Sampling::DEFAULT_EFFORT, seed: draft ? 42 : 1, max_output_tokens: nil, **sampling_options)
       @reasoning, @seed, @max_output_tokens = reasoning, seed, max_output_tokens
       @sampling_options = sampling_options
       @defaults = Sampling.new(reasoning: reasoning, draft: draft, **sampling_options)
@@ -95,6 +97,13 @@ module Citron
       @capacity = context_size || Generation.fit_context(@model, draft: draft, looped: looped)
       Generation.validate_model(@model, @capacity)
       @name = @model.metadata.fetch('general.name', File.basename(path, '.gguf'))
+      raise ArgumentError, 'image cache size must be nonnegative' if image_cache.negative?
+      @embeddings = Images::EmbeddingCache.new(image_cache*1024**2)
+      @embedding_width = @model.metadata.fetch('qwen4exp.embedding_length')
+      if mmproj
+        @vision = Images.open_vision(mmproj, @model)
+        @vision_identity = Images.identity(mmproj)
+      end
       @draft, @gpu_index = draft, gpu_index
       @vocab = Vocab.open(path)
       @end_thinking = Vocab.tokens(@vocab, '</think>').fetch(0)
@@ -105,6 +114,7 @@ module Citron
     end
 
     def close
+      @vision.close if @vision.respond_to?(:close)
       @cache.close
       Vocab.close(@vocab)
     end
@@ -123,7 +133,8 @@ module Citron
       res['Content-Type'] = 'application/json'
       route = req.path
       method = req.request_method
-      model = {id: @name, object: 'model', created: @created, owned_by: 'citron'}
+      model = {id: @name, object: 'model', created: @created, owned_by: 'citron',
+               architecture: {input_modalities: @vision ? %w[text image] : %w[text], output_modalities: %w[text]}}
       result = case route
                when '/health' then {status: 'ok'}
                when '/props' then properties
@@ -134,7 +145,7 @@ module Citron
                when '/v1/chat/completions', '/v1/completions'
                  return error(res, 405, 'Use POST') unless method == 'POST'
                  return error(res, 415, 'Expected application/json') unless req['content-type'].to_s.split(';').first == 'application/json'
-                 data = JSON.parse(req.body.to_s)
+                 data = JSON.parse(request_body(req))
                  raise ArgumentError, 'expected a JSON object' unless data.is_a?(Hash)
                  return error(res, 404, 'Unknown model', 'model_not_found') if data['model'] && data['model'] != @name
                  return completion(res, data, route == '/v1/chat/completions', req['x-conversation-id'])
@@ -144,6 +155,9 @@ module Citron
       res.body = JSON.generate(result)
     rescue JSON::ParserError
       error(res, 400, 'Invalid JSON')
+    rescue BodyTooLarge
+      res.keep_alive = false if res.respond_to?(:keep_alive=)
+      error(res, 413, "request body too large (max #{MAX_BODY / 1024**2} MiB)")
     rescue ArgumentError => e
       error(res, 400, e.message)
     rescue StandardError => e
@@ -153,15 +167,43 @@ module Citron
 
     private
 
+    # The body is counted while it is read, so a chunked upload cannot exceed the
+    # limit either. A declared Content-Length above it is refused before reading.
+    def request_body(req)
+      raise BodyTooLarge if req['content-length'].to_i > MAX_BODY
+      body = +''.b
+      req.body do |chunk|
+        body << chunk
+        raise BodyTooLarge if body.bytesize > MAX_BODY
+      end
+      body
+    end
+
+    # Encoder output for one request image, through the embedding LRU.
+    def image_embeddings(image)
+      @embeddings.fetch([image.digest, *@vision_identity]) do
+        start = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        data = Images.encode(@vision, image, @embedding_width)
+        warn format('citron: encoded a %dx%d image grid (%d rows) in %.2f s', image.nx, image.ny, image.rows,
+                    Process.clock_gettime(Process::CLOCK_MONOTONIC) - start)
+        data
+      end
+    end
+
     def properties
-      {role: 'model', model_alias: @name, model_path: File.basename(@model.path), total_slots: 1,
-       modalities: {vision: false, audio: false, video: false},
+      props = {role: 'model', model_alias: @name, model_path: File.basename(@model.path), total_slots: 1,
+       modalities: {vision: !!@vision, audio: false, video: false},
        chat_template: @model.metadata['tokenizer.chat_template'],
        chat_template_caps: {reasoning_effort_levels: Sampling::EFFORTS},
        default_generation_settings: {n_ctx: @capacity, params: {reasoning_effort: @reasoning, seed: @seed,
          n_predict: @max_output_tokens || -1, temperature: @defaults.temperature, reasoning_temperature: @defaults.reasoning_temperature,
          top_k: @defaults.top_k, top_p: @defaults.top_p, min_p: @defaults.min_p,
          presence_penalty: @defaults.presence_penalty, repeat_penalty: @defaults.repetition_penalty}}}
+      return props unless @vision
+      props.merge(vision: {image_min_tokens: Images::MIN_TOKENS, image_max_tokens: Images::MAX_TOKENS,
+                           max_images: Images::MAX_IMAGES, max_image_bytes: Images::MAX_BYTES,
+                           formats: Images::FORMATS, remote_urls: false,
+                           embedding_cache: {bytes: @embeddings.bytes, entries: @embeddings.size, budget: @embeddings.budget}})
     end
 
     def error(res, status, message, code = nil)
@@ -195,10 +237,15 @@ module Citron
         effort = data['reasoning_effort'] if data['reasoning_effort']
       end
       sampling = Sampling.new(reasoning: effort, draft: @draft, **@sampling_options.merge(options))
-      conversation = Chat.new(data['messages'], data.fetch('tools',[]), data.fetch('tool_choice','auto')) if chat
-      text = chat ? conversation.prompt(sampling) : data['prompt']
-      raise ArgumentError, 'expected a nonempty text prompt' unless text.is_a?(String) && !text.empty?
-      ids = Vocab.tokens(@vocab, text)
+      if chat
+        conversation = Chat.new(data['messages'], data.fetch('tools',[]), data.fetch('tool_choice','auto'), vision: @vision)
+        ids, media = conversation.encode(sampling, @vocab)
+        images = conversation.images
+      else
+        text = data['prompt']
+        raise ArgumentError, 'expected a nonempty text prompt' unless text.is_a?(String) && !text.empty?
+        ids, media, images = Vocab.tokens(@vocab, text), [], []
+      end
       room = @capacity - ids.length
       raise ArgumentError, "prompt has #{ids.length} tokens with a context size of #{@capacity}" unless room.positive?
       pre_encode = data['n_predict'] == 0 && !data.key?('max_tokens') && !data.key?('max_completion_tokens')
@@ -223,7 +270,7 @@ module Citron
       timings = Timings.new
       generate = proc do |&emit|
         @slot.synchronize do
-          reason, usage = run_completion(timings, ids, limit, seed, sampling, stops, conversation, chat && effort != 'off', reuse, cache_key, &emit)
+          reason, usage = run_completion(timings, ids, media, images, limit, seed, sampling, stops, conversation, chat && effort != 'off', reuse, cache_key, &emit)
           stats = timings.to_h
           warn format("citron %s: prefill %d tokens (%.2f tok/s), %d cached; decode %d tokens (%.2f tok/s)",
                       base[:id], stats[:prompt_n], stats[:prompt_per_second], stats[:cache_n],
@@ -278,14 +325,16 @@ module Citron
       res.body = JSON.generate(base.merge(choices: [choice.merge(index: 0, finish_reason: reason)], usage: usage, timings: stats))
     end
 
-    def run_completion(timings, ids, limit, seed, sampling, stops, conversation, thinking, reuse, cache_key)
+    def run_completion(timings, ids, media, images, limit, seed, sampling, stops, conversation, thinking, reuse, cache_key)
       field = thinking ? :reasoning_content : :content
       emit = proc { |s| yield field,s }
       output = Output.new(stops, &emit)
       call_bytes = nil
       calls = 0
       reason = catch(:stop) do
-        @cache.generate(ids, limit, sampling: sampling, seed: seed, reuse: reuse, key: cache_key, timings: timings) do |id|
+        embed = ->(i) { image_embeddings(images.fetch(i)) }
+        @cache.generate(ids, limit, sampling: sampling, seed: seed, reuse: reuse, key: cache_key, timings: timings,
+                        media: media, embed: embed) do |id|
           timings.record_token
           if call_bytes && id == @tool_end
             body = call_bytes.force_encoding('UTF-8').scrub

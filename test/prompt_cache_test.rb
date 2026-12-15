@@ -33,13 +33,53 @@ class PromptCacheTest < Minitest::Test
     end
   end
 
+  # A target that also records what every attention row was written from: a
+  # token id, or [digest, image row, embedding values] for image rows.
+  class MediaTarget < Target
+    attr_reader :calls
+    def initialize
+      super
+      @calls = []
+    end
+    def rewind(n,state)
+      raise 'wrong checkpoint' unless (state || 0) == n
+      @tokens.slice!(n..)
+      raise 'wrong attention rows' unless @rows.first(n).map { |r| r.is_a?(Array) ? Citron::IMAGE_PAD : r } == @tokens
+    end
+    def image_rows = @rows.each_with_index.select { |r,_| r.is_a?(Array) }.to_h { |r,s| [s,r] }
+    def prefill(ids, media: nil)
+      @calls << [:prefill, position, ids.size, media]
+      n = position
+      ids.each_with_index do |id,k|
+        s = n+k
+        m = media&.find { |x| x.range.cover?(s) }
+        if m
+          raise 'image row without IMAGE_PAD' unless id == Citron::IMAGE_PAD
+          raise "missing embeddings for slot #{s}" unless m.embeddings
+          r = s-m.slot
+          @rows[s] = [m.digest, r, m.embeddings.byteslice(r*8,8).unpack('e*')]
+        else
+          @rows[s] = id
+        end
+      end
+      @tokens.concat(ids)
+      yield n,ids.size
+    end
+    def step(id, media: nil)
+      @calls << [:step, position, 1, media]
+      @rows[position] = id
+      @tokens << id
+      [id,0.0].pack('L<e')
+    end
+  end
+
   def setup
     @sampling = Citron::Sampling.new
   end
 
-  def with_cache(sessions: 4, ram_mib: 8192)
+  def with_cache(sessions: 4, ram_mib: 8192, target: Target)
     cache = Citron::PromptCache.new(nil,nil,32768,sessions:sessions,ram_mib:ram_mib)
-    open = ->(*, **, &ready) { ready.call(Target.new) }
+    open = ->(*, **, &ready) { ready.call(@target = target.new) }
     Citron::Qwen4Verifier.stub(:open, open) { yield cache }
   ensure
     cache.close
@@ -98,5 +138,181 @@ class PromptCacheTest < Minitest::Test
       @sampling = Citron::Sampling.new(temperature:0.5,top_k:4)
       assert_equal 3,warm(cache,[1,2,3,4])
     end
+  end
+
+
+  # Image prompts: text ids with framed IMAGE_PAD runs, and a fresh media list
+  # per request (generate fills in embeddings).
+  def image_prompt(before, images, after = 3, gap: 10)
+    ids, spec = Array.new(before) { |i| i % 1000 }, []
+    images.each do |digest,nx,ny|
+      ids << Citron::VISION_START
+      spec << [ids.size,nx,ny,digest]
+      ids.concat([Citron::IMAGE_PAD]*(nx*ny)) << Citron::VISION_END
+      ids.concat(Array.new(gap) { |i| 5000+i })
+    end
+    ids.concat(Array.new(after) { |i| 9000+i })
+    [ids, spec]
+  end
+
+  def media(spec) = spec.map { |slot,nx,ny,digest| Citron::Media.new(slot:slot,nx:nx,ny:ny,digest:digest) }
+
+  def embeddings(digest, rows) = Array.new(rows) { |r| [digest.sum, r] }.flatten.pack('e*')
+
+  def warm_images(cache, ids, spec, key=nil, reuse: true, &embed)
+    list = media(spec)
+    @embedded = []
+    embed ||= ->(i) { @embedded << list[i].digest; embeddings(list[i].digest, list[i].rows) }
+    cache.generate(ids,0,sampling:@sampling,seed:1,reuse:reuse,key:key,media:list,embed:embed)
+    cache.cached_tokens
+  end
+
+  def assert_image_rows(spec, from = 0)
+    rows = @target.image_rows
+    spec.each do |slot,nx,ny,digest|
+      (slot...slot+nx*ny).each do |s|
+        next if s < from
+        assert_equal [digest,s-slot,[digest.sum.to_f,(s-slot).to_f]], rows.fetch(s), "slot #{s}"
+      end
+    end
+  end
+
+  def test_same_text_with_a_different_image_is_not_reused
+    with_cache(target: MediaTarget) do |cache|
+      ids, a = image_prompt(10, [['A',4,3]])
+      assert_equal 0,warm_images(cache,ids,a)
+      assert_equal ['A'],@embedded
+      _, b = image_prompt(10, [['B',4,3]])
+      assert_equal ids.size, image_prompt(10, [['B',4,3]]).first.size
+      # Equal ids, different image: reuse stops before the image and, with no
+      # checkpoint there, restarts at 0.
+      assert_equal 0,warm_images(cache,ids,b)
+      assert_equal ['B'],@embedded
+      assert_image_rows(b)
+    end
+  end
+
+  def test_same_image_is_reused_without_encoding
+    with_cache(target: MediaTarget) do |cache|
+      ids, a = image_prompt(10, [['A',4,3]])
+      assert_equal 0,warm_images(cache,ids,a)
+      more = ids[0...-1] + [7,8,9]
+      assert_equal ids.size-1,warm_images(cache,more,a)
+      assert_empty @embedded
+      # The engine still gets the whole list (for M-RoPE), without embeddings.
+      _, _, _, list = @target.calls.last
+      assert_equal [['A',nil]], list.map { |m| [m.digest,m.embeddings] }
+      assert_image_rows(a)
+    end
+  end
+
+  def test_second_image_is_encoded_and_first_is_not
+    with_cache(target: MediaTarget) do |cache|
+      ids, a = image_prompt(10, [['A',2,2]], 0)
+      assert_equal 0,warm_images(cache,ids,a)
+      ids2, ab = image_prompt(10, [['A',2,2],['B',3,1]])
+      assert_equal ids.size-1,warm_images(cache,ids2,ab)
+      assert_equal ['B'],@embedded
+      assert_image_rows(ab)
+    end
+  end
+
+  def test_restore_inside_an_image_from_a_checkpoint
+    with_cache(target: MediaTarget) do |cache|
+      # Image rows 8001...8601 straddle the checkpoint at 8192.
+      ids, a = image_prompt(8000, [['A',30,20]], 500, gap: 0)
+      assert_equal 8001, a[0][0]
+      assert_equal 0,warm_images(cache,ids,a)
+      edit = ids.dup
+      edit[-100] = -1
+      @target.calls.clear
+      assert_equal 8192,warm_images(cache,edit,a)
+      assert_equal ['A'],@embedded
+      first = @target.calls.find { |c| c[0] == :prefill }
+      assert_equal 8192, first[1]
+      assert_image_rows(a)
+      # A different image at the same place cannot use the checkpoint inside it.
+      _, b = image_prompt(8000, [['B',30,20]], 500, gap: 0)
+      assert_equal 0,warm_images(cache,edit,b)
+      assert_image_rows(b)
+    end
+  end
+
+  def test_parked_sessions_keep_their_images
+    with_cache(target: MediaTarget) do |cache|
+      ids, x = image_prompt(10, [['X',3,3]])
+      _, y = image_prompt(10, [['Y',3,3]])
+      assert_equal 0,warm_images(cache,ids,x,'A')
+      assert_equal 0,warm_images(cache,ids,y,'B')
+      assert_equal ids.size-1,warm_images(cache,ids,x,'A')
+      assert_empty @embedded
+      assert_image_rows(x)
+      assert_equal ids.size-1,warm_images(cache,ids,y,'B')
+      assert_image_rows(y)
+      assert_equal 0,warm_images(cache,ids,y,'A')
+      assert_equal ['Y'],@embedded
+    end
+  end
+
+  def test_literal_image_pad_ids_never_match_an_image
+    with_cache(target: MediaTarget) do |cache|
+      ids, x = image_prompt(10, [['X',2,2]])
+      assert_equal 0,warm_images(cache,ids,[])
+      assert_equal 0,warm_images(cache,ids,x)
+      assert_image_rows(x)
+      # The parked text-only history matches exactly again.
+      assert_equal ids.size-1,warm_images(cache,ids,[])
+      assert_empty @target.image_rows
+    end
+  end
+
+  def test_encoder_failure_keeps_the_cached_prefix
+    with_cache(target: MediaTarget) do |cache|
+      ids, a = image_prompt(10, [['A',2,2]])
+      assert_equal 0,warm_images(cache,ids,a)
+      ids2, ab = image_prompt(10, [['A',2,2],['B',2,2]])
+      failing = ->(_) { raise ArgumentError, 'image 2 could not be decoded' }
+      assert_raises(ArgumentError) { warm_images(cache,ids2,ab,&failing) }
+      target = @target
+      assert_equal ids.size-1,warm_images(cache,ids,a)
+      assert_same target,@target
+      assert_empty @embedded
+    end
+  end
+
+  def test_text_only_calls_do_not_pass_media
+    with_cache(target: MediaTarget) do |cache|
+      warm(cache,[1,2,3,4])
+      assert_equal [[:prefill,0,3,nil]], @target.calls
+    end
+  end
+
+  def test_step_gets_media
+    with_cache(target: MediaTarget) do |cache|
+      ids, a = image_prompt(4, [['A',2,1]])
+      list = media(a)
+      embed = ->(i) { embeddings(list[i].digest, list[i].rows) }
+      Citron::Vocab.stub(:eog?, true) do
+        cache.generate(ids,1,sampling:Citron::Sampling.new(temperature:0),seed:1,reuse:true,media:list,embed:embed) { }
+      end
+      kind, pos, _, passed = @target.calls.last
+      assert_equal [:step, ids.size-1], [kind, pos]
+      assert_same list, passed
+    end
+  end
+
+  def test_media_prefix_clamps_at_the_first_differing_image
+    m = ->(slot,digest,nx=2,ny=2) { Citron::Media.new(slot:slot,nx:nx,ny:ny,digest:digest) }
+    clamp = Citron::PromptCache.method(:media_prefix)
+    assert_equal 50, clamp.(50,[m.(5,'a'),m.(20,'b')],[m.(5,'a'),m.(20,'b')])
+    assert_equal 20, clamp.(50,[m.(5,'a'),m.(20,'b')],[m.(5,'a'),m.(20,'c')])
+    assert_equal 5, clamp.(50,[m.(5,'a'),m.(20,'b')],[m.(5,'z'),m.(20,'c')])
+    assert_equal 20, clamp.(50,[m.(5,'a'),m.(20,'b')],[m.(5,'a')])
+    assert_equal 20, clamp.(50,[m.(5,'a')],[m.(5,'a'),m.(20,'b')])
+    assert_equal 5, clamp.(50,[m.(5,'a',2,2)],[m.(5,'a',4,1)])
+    # Images at or after n do not matter; one straddling n does.
+    assert_equal 20, clamp.(20,[m.(5,'a'),m.(20,'b')],[m.(5,'a'),m.(20,'c')])
+    assert_equal 21, clamp.(21,[m.(5,'a'),m.(20,'b')],[m.(5,'a'),m.(20,'b')])
+    assert_equal 20, clamp.(21,[m.(20,'b')],[m.(20,'c')])
   end
 end

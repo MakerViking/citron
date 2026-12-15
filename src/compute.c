@@ -406,7 +406,7 @@ int citron_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t le
         .dstSet = c->set, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &db};
     vkUpdateDescriptorSets(c->device, 1, &write, 0, NULL);
     if (workspace_bytes) {
-        if (parent) {
+        if (parent && parent->workspace_bytes) {
             if (parent->workspace_bytes != workspace_bytes) { rc = VK_ERROR_INITIALIZATION_FAILED; goto fail; }
             c->workspace = parent->workspace;
         } else {
@@ -695,6 +695,64 @@ void citron_output(Compute *c, uint64_t offset, uint32_t bytes) {
     vkCmdCopyBuffer(c->cmd, offset>>32 ? c->workspace : c->local_buffer, c->buffer, 1, &copy);
     memory_barrier(c->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
                    VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+}
+
+/* Copy between the mapped host arena and device memory inside the recorded
+ * schedule. Bit 32 of the device offset selects the workspace. Unlike
+ * citron_input, the host offset is explicit, so many host ranges (such as
+ * one vision layer's weights after another) can stream into one reused
+ * device slot. CITRON_COPY_TO_HOST reads back instead. CITRON_COPY_DEFER
+ * leaves the transfer unordered against the following dispatches until
+ * citron_transfer_join, so the copy can overlap independent compute. */
+void citron_copy_host(Compute *c, uint64_t host, uint64_t device, uint32_t bytes, uint32_t flags) {
+    VkBuffer target = device >> 32 ? c->workspace : c->local_buffer;
+    uint32_t limit = device >> 32 ? c->workspace_bytes : c->bytes;
+    uint32_t offset = (uint32_t)device;
+    if (c->spans || device >> 33 || !target || !bytes || host > c->mapped_bytes || bytes > c->mapped_bytes - host ||
+        offset > limit || bytes > limit - offset) { c->invalid_transfer = 1; return; }
+    if (flags & CITRON_COPY_TO_HOST) {
+        VkBufferCopy copy = {offset, host, bytes};
+        memory_barrier(c->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                       VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                       VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+        vkCmdCopyBuffer(c->cmd, target, c->buffer, 1, &copy);
+        memory_barrier(c->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                       VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+        return;
+    }
+    // Earlier dispatches may still read or write the slot being replaced.
+    memory_barrier(c->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                   VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                   VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+    VkBufferCopy copy = {host, offset, bytes};
+    vkCmdCopyBuffer(c->cmd, c->buffer, target, 1, &copy);
+    if (!(flags & CITRON_COPY_DEFER)) citron_transfer_join(c);
+}
+
+void citron_transfer_join(Compute *c) {
+    memory_barrier(c->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+}
+
+/* Replace the primary schedule of a context that records only that one
+ * (the vision encoder re-records when the image grid changes). The caller
+ * guarantees the queue is idle, as after any citron_run. */
+int citron_restart(Compute *c) {
+    if (c->decode_cmd || c->prompt_cmd) return VK_ERROR_INITIALIZATION_FAILED;
+    vkFreeCommandBuffers(c->device, c->commands, 1, &c->cmd);
+    c->cmd = VK_NULL_HANDLE;
+    VkCommandBufferAllocateInfo ca = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = c->commands, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
+    VkResult rc = vkAllocateCommandBuffers(c->device, &ca, &c->cmd);
+    if (rc != VK_SUCCESS) return rc;
+    VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    rc = vkBeginCommandBuffer(c->cmd, &begin);
+    if (rc != VK_SUCCESS) return rc;
+    c->invalid_transfer = 0;
+    c->timed_dispatches = 0;
+    if (c->timers && c->profile_mode == 0) vkCmdResetQueryPool(c->cmd, c->timers, 0, MAX_TIMESTAMPS);
+    vkCmdBindPipeline(c->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipelines[0]);
+    return VK_SUCCESS;
 }
 
 int citron_finish(Compute *c) {

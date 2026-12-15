@@ -12,6 +12,11 @@ module Citron
     end
 
     # Host checkpoints use compact staging. Absolute-position target KV stays on the GPU.
+    # citron_copy_host flags: read back instead of upload; leave an upload
+    # unordered against later dispatches until transfer_join.
+    COPY_TO_HOST = 1
+    COPY_DEFER = 2
+
     SAVE_STATE = 22
     LOAD_STATE = 23
 

@@ -1,0 +1,15 @@
+#!/usr/sbin/nft -f
+# Citron has no authentication. Port 9931 accepts only this PC itself and the
+# home server (set its MAC address below). Its Docker containers share the
+# server's MAC address, so the rule matches the MAC rather than one IP.
+# Everything else on port 9931, including VPN interfaces, is dropped.
+table inet citron
+delete table inet citron
+table inet citron {
+	chain input {
+		type filter hook input priority filter - 1; policy accept;
+		tcp dport 9931 iif "lo" accept
+		tcp dport 9931 ether saddr aa:bb:cc:dd:ee:ff counter accept
+		tcp dport 9931 counter drop
+	}
+}

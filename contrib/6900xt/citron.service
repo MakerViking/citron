@@ -1,5 +1,5 @@
 [Unit]
-Description=Citron (Qwen4-35B-A3B on the RX 6900 XT, OpenAI-compatible API on 127.0.0.1:8080)
+Description=Citron (Qwen4-35B-A3B on the RX 6900 XT, OpenAI-compatible API on port 9931)
 Documentation=https://github.com/MakerViking/citron/blob/rdna2-6900xt/README.md
 
 [Service]
@@ -8,9 +8,13 @@ WorkingDirectory=%h/Koding/projects/citron/src
 # MODEL and DRAFT are written by the `citron` fish function (citron start [stock|alt]).
 Environment=MODEL=/mnt/samsung970/models/qwen4-gsq/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
 Environment=DRAFT=/mnt/samsung970/models/qwen4-dflash2/Qwen4-35B-A3B-DFlash2-Q8_0.gguf
+# 0.0.0.0 so Bragi on the Unraid server can reach it; citron-firewall.service limits who gets in.
+Environment=LISTEN=0.0.0.0:9931
 EnvironmentFile=-%h/.config/citron/citron.env
+# Citron has no authentication: refuse to listen beyond loopback unless the firewall rule is active.
+ExecStartPre=/bin/sh -c 'case "$$LISTEN" in 127.*) exit 0;; esac; systemctl is-active -q citron-firewall.service && exit 0; echo "citron-firewall.service is not active; refusing to listen on $$LISTEN" >&2; exit 1'
 # gpu.sh takes the GPU lock, so a benchmark or test never shares the card with the server.
-ExecStart=%h/Koding/projects/citron/tools/gpu.sh /usr/bin/ruby bin/citron --listen 127.0.0.1:8080 --model ${MODEL} --draft ${DRAFT}
+ExecStart=%h/Koding/projects/citron/tools/gpu.sh /usr/bin/ruby bin/citron --listen ${LISTEN} --model ${MODEL} --draft ${DRAFT}
 # No automatic restart: a failed start usually means the VRAM is in use (a game), and retrying would fight it.
 Restart=no
 TimeoutStopSec=20

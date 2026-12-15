@@ -1,0 +1,13 @@
+[Unit]
+Description=Restrict the Citron model port (9931) to this PC and the Unraid server
+Before=network-pre.target
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/nft -f /etc/nftables.d/citron.nft
+ExecStop=/usr/bin/nft delete table inet citron
+
+[Install]
+WantedBy=multi-user.target

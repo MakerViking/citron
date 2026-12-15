@@ -9,16 +9,16 @@ function citron --description 'Start/stop the local Citron model server: citron 
                 echo "unknown model '$argv[2]' (use stock or alt)"; return 1
             end
             mkdir -p ~/.config/citron
-            echo "MODEL=$model" > ~/.config/citron/citron.env
+            string match -v -r "^MODEL=" < ~/.config/citron/citron.env 2>/dev/null > ~/.config/citron/citron.env.new; echo "MODEL=$model" >> ~/.config/citron/citron.env.new; mv ~/.config/citron/citron.env.new ~/.config/citron/citron.env
             systemctl --user restart citron.service; or return 1
             echo -n "loading $(basename (dirname $model))"
             for i in (seq 180)
-                if curl -s -m 1 http://127.0.0.1:8080/v1/models >/dev/null 2>&1
+                if curl -s -m 1 http://127.0.0.1:9931/v1/models >/dev/null 2>&1
                     # The weights load onto the GPU with the first request (~8 s); do it now.
-                    curl -s -m 300 http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
+                    curl -s -m 300 http://127.0.0.1:9931/v1/chat/completions -H 'Content-Type: application/json' \
                         -d '{"messages":[{"role":"user","content":"hi"}],"max_tokens":1,"reasoning_effort":"off"}' >/dev/null
                     echo
-                    echo "ready: http://127.0.0.1:8080/ (chat UI) and http://127.0.0.1:8080/v1 (OpenAI API)"
+                    echo "ready: http://127.0.0.1:9931/ (chat UI) and http://127.0.0.1:9931/v1 (OpenAI API)"
                     journalctl --user -u citron -b --no-pager -o cat | string match -r '^context .*' | tail -1
                     return 0
                 end
@@ -44,7 +44,7 @@ function citron --description 'Start/stop the local Citron model server: citron 
         case status
             if systemctl --user -q is-active citron.service
                 set -l model (string replace -r '^MODEL=' '' < ~/.config/citron/citron.env 2>/dev/null)
-                echo "running: "(basename (dirname "$model"))" on http://127.0.0.1:8080"
+                echo "running: "(basename (dirname "$model"))" on http://127.0.0.1:9931"
             else
                 echo "not running"
             end

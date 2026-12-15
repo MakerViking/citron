@@ -8,6 +8,11 @@
 # (default: the last prompt token), then for each FORCED token and for GENERATE
 # greedy tokens (CPU argmax of the dumped logits, lowest id on ties).
 # --prefill 0 decodes the whole prompt one token at a time.
+#
+# --media FILE:START:NX:NY (repeatable) places an image whose first row is
+# prompt slot START: its rows take their input from FILE (int32 rows, int32
+# 2048, float32 data, e.g. runs/vision/golden/e2e/out/X.embd.f32) and rotate
+# with M-RoPE (lib/citron/mrope.rb). TOKENS.bin holds <|image_pad|> there.
 require 'optparse'
 require_relative '../lib/citron/generation'
 
@@ -19,6 +24,7 @@ forced = []
 generate = 0
 out = nil
 ids_out = nil
+images = []
 parser = OptionParser.new do |opts|
   opts.banner = "Usage: #{$0} [options] MODEL.gguf TOKENS.bin"
   opts.on('--batch N', Integer, 'Prompt batch width (default 1024)') { |v| batch = v }
@@ -29,6 +35,11 @@ parser = OptionParser.new do |opts|
   opts.on('--generate N', Integer, 'Greedy tokens after the forced ones') { |v| generate = v }
   opts.on('--out FILE', 'Logit output (default stdout)') { |v| out = v }
   opts.on('--ids-out FILE', 'Write the fed continuation ids (forced + generated)') { |v| ids_out = v }
+  opts.on('--media FILE:START:NX:NY', 'Image embeddings for prompt slots START... (repeatable)') do |v|
+    file, start, nx, ny = v.match(/\A(.+):([0-9]+):([0-9]+):([0-9]+)\z/)&.captures
+    raise OptionParser::InvalidArgument, 'expected FILE:START:NX:NY' unless file
+    images << [file, start.to_i, nx.to_i, ny.to_i]
+  end
 end
 parser.parse!
 abort parser.to_s unless ARGV.size == 2
@@ -44,6 +55,14 @@ abort "context #{capacity} is smaller than #{total} tokens" if capacity < total
 
 model = Citron::GGUF.new(path)
 Citron::Generation.validate_model(model, capacity)
+media = images.map do |file, start, nx, ny|
+  data = File.binread(file)
+  rows, width = data.unpack('l<2')
+  abort "#{file}: expected #{nx}x#{ny} rows of 2048 floats" unless rows == nx*ny && width == 2048 && data.bytesize == 8+rows*width*4
+  Citron::Media.new(slot: start, nx: nx, ny: ny, embeddings: data.byteslice(8..))
+end
+layout = Citron::MRoPE::Layout.new(media).check(ids, 0)
+Citron::MRoPE.check_model(model) unless layout.empty?
 layers = model.metadata.fetch('qwen4exp.block_count')-model.metadata.fetch('qwen4exp.nextn_predict_layers')
 embedding = Citron::Qwen4Embedding.new(model)
 graphs = Citron::Qwen4CompletionGraph.groups(model,0...layers,capacity,batch,prompt_tokens:[prefill,1].max,prompt_cache_layer:layers-1)
@@ -73,9 +92,10 @@ begin
     pos = 0
     [[batch,1],*graphs.first.tail_modes].each do |width,mode|
       while width > 1 && pos+width <= prefill
-        embedding.write_inputs(active,ids.slice(pos,width))
+        embedding.write_inputs(active,ids.slice(pos,width),start:pos,media:layout.media)
         positions = (pos...pos+width).to_a.pack('L<*')
-        active[0...-1].each { |g,_,arena| arena[g.position*4,positions.bytesize] = positions }
+        rope = layout.rows(pos,width)
+        active[0...-1].each { |g,_,arena| g.write_rows(arena,positions,rope) }
         Citron::Compute.check(Citron::Compute.run_chain(chain,active.size-1,mode))
         pos += width
       end
@@ -85,8 +105,9 @@ begin
     loop do
       id = queue[pos] or break
       head_needed = pos >= from
-      embedding.write_inputs(active,[id])
-      active.each { |g,_,arena| arena[g.position*4,4] = [pos].pack('L<') }
+      embedding.write_inputs(active,[id],start:pos,media:layout.media)
+      rope = layout.rows(pos,1)
+      active.each { |g,_,arena| g.write_rows(arena,[pos].pack('L<'),rope) }
       Citron::Compute.check(Citron::Compute.run_chain(chain,head_needed ? active.size : active.size-1,0))
       pos += 1
       next unless head_needed

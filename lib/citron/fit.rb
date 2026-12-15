@@ -22,6 +22,9 @@ module Citron
     # verifier, whose groups add per-row prefix states and verification
     # schedules, plus the drafter's device arena (about 450 MiB in all at
     # batch 1024 for the Q8_0 drafter at width eight).
+    # The GPU vision encoder (VisionGPU) adds nothing: its weights stay in
+    # host memory and it computes inside the shared prefill workspace, which
+    # is idle between text schedules (VisionGPU.usable?).
     def target_bytes(model, capacity, batch, draft: nil)
       layers = model.metadata.fetch('qwen4exp.block_count') - model.metadata.fetch('qwen4exp.nextn_predict_layers')
       if draft

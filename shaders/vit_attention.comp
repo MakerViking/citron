@@ -1,0 +1,110 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+// Non-causal vision attention, head width 72, fp32 throughout. A workgroup
+// streams TILE keys at a time through shared memory with an online softmax,
+// so the N x N scores never exist. qkv rows hold [q | k | v], each `span`
+// (= heads * 72) wide. Grid: (ceil(n / 128), heads).
+//
+// Shared-memory reads, not FMAs, bound this kernel: a 16-byte read returns
+// 512 bytes per wave. So the two lanes of a pair split the 72 dimensions and
+// each lane serves two queries: every K or V vector read from shared memory
+// then feeds twice the arithmetic. The halves of each dot product meet
+// through one lane swap. On the 6900 XT at 2116 tokens this layout takes
+// 0.79 s for 27 layers, against 1.13 s for one query per lane.
+layout(local_size_x = 128) in;
+
+layout(binding = 0, std430) buffer Vecs { vec4 v[]; } vb[2];
+#define WS 1
+
+layout(push_constant) uniform Params {
+    uint qkv, dst;   // 4-word aligned workspace offsets
+    uint n, span;    // tokens, q/k/v block width in words
+    uint ldo, col;   // output row stride and first output column (words)
+    uint scale_bits; // 1/sqrt(72) as float bits
+} p;
+
+const uint D4 = 18u, H4 = 9u;  // vec4s per head and per half head
+const uint TILE = 16u;
+shared vec4 Ks[TILE][D4];
+shared vec4 Vs[TILE][D4];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x, head = gl_WorkGroupID.y;
+    uint half_ = tid & 1u, h0 = half_ * H4;
+    uint qa = gl_WorkGroupID.x * 128u + (tid >> 1) * 2u, qb = qa + 1u;
+    uint row4 = 3u * p.span / 4u, span4 = p.span / 4u, base4 = p.qkv / 4u + head * D4;
+    float scale = uintBitsToFloat(p.scale_bits);
+    const float NEG_INF = uintBitsToFloat(0xff800000u);
+    vec4 qA[H4], qB[H4], oA[H4], oB[H4];
+    [[unroll]] for (uint d = 0u; d < H4; ++d) {
+        qA[d] = qa < p.n ? vb[WS].v[base4 + qa * row4 + h0 + d] : vec4(0.0);
+        qB[d] = qb < p.n ? vb[WS].v[base4 + qb * row4 + h0 + d] : vec4(0.0);
+        oA[d] = vec4(0.0);
+        oB[d] = vec4(0.0);
+    }
+    float mA = NEG_INF, mB = NEG_INF, lA = 0.0, lB = 0.0;
+    for (uint start = 0u; start < p.n; start += TILE) {
+        barrier();
+        [[unroll]] for (uint t = 0u; t < (2u * TILE * D4 + 127u) / 128u; ++t) {
+            uint index = tid + 128u * t;
+            if (index >= 2u * TILE * D4) break;
+            uint which = index / (TILE * D4);
+            uint rest = index - which * TILE * D4;
+            uint key = rest / D4, d = rest - key * D4;
+            uint row = start + key;
+            vec4 value = row < p.n ? vb[WS].v[base4 + row * row4 + (which + 1u) * span4 + d] : vec4(0.0);
+            if (which == 0u) Ks[key][d] = value; else Vs[key][d] = value;
+        }
+        barrier();
+        float sA[TILE], sB[TILE];
+        float topA = mA, topB = mB;
+        [[unroll]] for (uint j = 0u; j < TILE; ++j) {
+            float pa = 0.0, pb = 0.0;
+            [[unroll]] for (uint d = 0u; d < H4; ++d) {
+                vec4 k = Ks[j][h0 + d];
+                // Explicit fma: RADV does not contract a += b * c on its own.
+                pa = fma(qA[d].x, k.x, fma(qA[d].y, k.y, fma(qA[d].z, k.z, fma(qA[d].w, k.w, pa))));
+                pb = fma(qB[d].x, k.x, fma(qB[d].y, k.y, fma(qB[d].z, k.z, fma(qB[d].w, k.w, pb))));
+            }
+            // IEEE addition is commutative, so both lanes hold the same sum.
+            pa += subgroupShuffleXor(pa, 1u);
+            pb += subgroupShuffleXor(pb, 1u);
+            bool valid = start + j < p.n;
+            sA[j] = valid ? pa * scale : NEG_INF;
+            sB[j] = valid ? pb * scale : NEG_INF;
+            topA = max(topA, sA[j]);
+            topB = max(topB, sB[j]);
+        }
+        float cA = exp(mA - topA), cB = exp(mB - topB);
+        lA *= cA;
+        lB *= cB;
+        [[unroll]] for (uint d = 0u; d < H4; ++d) {
+            oA[d] *= cA;
+            oB[d] *= cB;
+        }
+        [[unroll]] for (uint j = 0u; j < TILE; ++j) {
+            float eA = exp(sA[j] - topA), eB = exp(sB[j] - topB);
+            lA += eA;
+            lB += eB;
+            [[unroll]] for (uint d = 0u; d < H4; ++d) {
+                vec4 v = Vs[j][h0 + d];
+                oA[d] = fma(vec4(eA), v, oA[d]);
+                oB[d] = fma(vec4(eB), v, oB[d]);
+            }
+        }
+        mA = topA;
+        mB = topB;
+    }
+    uint col4 = (p.col + head * 72u) / 4u + h0;
+    if (qa < p.n) {
+        float inv = 1.0 / lA;
+        uint out4 = p.dst / 4u + qa * (p.ldo / 4u) + col4;
+        [[unroll]] for (uint d = 0u; d < H4; ++d) vb[WS].v[out4 + d] = oA[d] * inv;
+    }
+    if (qb < p.n) {
+        float inv = 1.0 / lB;
+        uint out4 = p.dst / 4u + qb * (p.ldo / 4u) + col4;
+        [[unroll]] for (uint d = 0u; d < H4; ++d) vb[WS].v[out4 + d] = oB[d] * inv;
+    }
+}

@@ -1,0 +1,121 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// Element-wise and row stages of the vision encoder (one pipeline per OP).
+// Patches use llama.cpp's 2x2 merge order: s = ((by*(gw/2) + bx)*2 + dy)*2 + dx
+// for the patch at y = 2*by + dy, x = 2*bx + dx.
+layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint OP = 0u;
+const uint STATS = 0u, ROPE = 1u, POSITION = 2u, PATCHES = 3u;
+
+layout(binding = 0, std430) buffer Words { float f[]; } fb[2];
+layout(binding = 0, std430) buffer Ints { uint u[]; } ub[2];
+#define WS 1
+
+// STATS:    a = x, b = (mean, scale) pairs, n = rows, d = width, e = eps bits
+// ROPE:     a = qkv (rotated in place), n = tokens, d = span (heads * 72), e = heads, b = cos/sin table, g = gw
+// POSITION: a = x (+= interpolated table), b = 48x48 table, c = x coords, e = y coords, n = patches, g = gw
+// PATCHES:  a = pixels [3][H][W] (planar, llama.cpp's inp_raw), b = destination [n][768], c = H, n = patches,
+//           g = gw, d = W, e = 1 to round to fp16
+layout(push_constant) uniform Params { uint a, b, c, n, d, e, g; } p;
+
+// Round to the nearest fp16 value, ties to even (packHalf2x16 truncates on AMD).
+float half_round(float x) {
+    uint u = floatBitsToUint(x), a = u & 0x7fffffffu;
+    if (a < 0x38800000u) return roundEven(x * 16777216.0) * (1.0 / 16777216.0); // fp16 subnormals: steps of 2^-24
+    a = (a + 0xfffu + ((a >> 13) & 1u)) & 0xffffe000u;
+    return uintBitsToFloat((u & 0x80000000u) | min(a, 0x7f800000u));
+}
+
+uvec2 patch_xy(uint s) {
+    uint block = s >> 2, bw = p.g >> 1;
+    uint by = block / bw, bx = block - by * bw;
+    return uvec2(2u * bx + (s & 1u), 2u * by + ((s >> 1) & 1u));
+}
+
+void stats() {
+    // One subgroup per row. The host dispatches ceil(n / 4) groups (four wave32
+    // subgroups each); the stride keeps every row covered at any subgroup size.
+    for (uint row = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID; row < p.n;
+         row += gl_NumWorkGroups.x * gl_NumSubgroups) {
+        uint base = p.a + row * p.d;
+        // Kahan-compensated lane sums stand in for ggml_norm's double accumulators.
+        precise float sum = 0.0, carry = 0.0;
+        for (uint i = gl_SubgroupInvocationID; i < p.d; i += gl_SubgroupSize) {
+            precise float y = fb[WS].f[base + i] - carry;
+            precise float t = sum + y;
+            carry = (t - sum) - y;
+            sum = t;
+        }
+        precise float mean = (subgroupAdd(sum) - subgroupAdd(carry)) / float(p.d);
+        precise float sum2 = 0.0, carry2 = 0.0;
+        for (uint i = gl_SubgroupInvocationID; i < p.d; i += gl_SubgroupSize) {
+            precise float v = fb[WS].f[base + i] - mean;
+            precise float y = v * v - carry2;
+            precise float t = sum2 + y;
+            carry2 = (t - sum2) - y;
+            sum2 = t;
+        }
+        precise float variance = (subgroupAdd(sum2) - subgroupAdd(carry2)) / float(p.d);
+        precise float scale = 1.0 / sqrt(variance + uintBitsToFloat(p.e));
+        if (subgroupElect()) {
+            fb[WS].f[p.b + 2u * row] = mean;
+            fb[WS].f[p.b + 2u * row + 1u] = scale;
+        }
+    }
+}
+
+void main() {
+    if (OP == STATS) { stats(); return; }
+    uint stride = gl_NumWorkGroups.x * 128u;
+    if (OP == ROPE) {
+        // One thread per rotated pair (i, i + 36) of a q or k head.
+        uint heads = p.e, total = p.n * 2u * heads * 36u;
+        for (uint t = gl_GlobalInvocationID.x; t < total; t += stride) {
+            uint i = t % 36u, rest = t / 36u;
+            uint head = rest % heads, rest2 = rest / heads;
+            uint which = rest2 & 1u, s = rest2 >> 1;
+            uvec2 xy = patch_xy(s);
+            // Pairs 0..17 follow the row (y), pairs 18..35 the column (x).
+            uint pos = i < 18u ? xy.y : xy.x, j = i < 18u ? i : i - 18u;
+            float c = fb[WS].f[p.b + 2u * (pos * 18u + j)], sn = fb[WS].f[p.b + 2u * (pos * 18u + j) + 1u];
+            uint at = p.a + s * 3u * p.d + which * p.d + head * 72u + i;
+            float x0 = fb[WS].f[at], x1 = fb[WS].f[at + 36u];
+            precise float y0 = x0 * c - x1 * sn;
+            precise float y1 = x0 * sn + x1 * c;
+            fb[WS].f[at] = y0;
+            fb[WS].f[at + 36u] = y1;
+        }
+    } else if (OP == POSITION) {
+        uint total = p.n * 1152u;
+        for (uint t = gl_GlobalInvocationID.x; t < total; t += stride) {
+            uint s = t / 1152u, ch = t - s * 1152u;
+            uvec2 xy = patch_xy(s);
+            // Bilinear, align_corners: (x0, x1, dx) per column and (y0, y1, dy) per row,
+            // precomputed in fp32 exactly as ggml's upscale computes them.
+            uint x0 = ub[WS].u[p.c + 3u * xy.x], x1 = ub[WS].u[p.c + 3u * xy.x + 1u];
+            float dx = fb[WS].f[p.c + 3u * xy.x + 2u];
+            uint y0 = ub[WS].u[p.e + 3u * xy.y], y1 = ub[WS].u[p.e + 3u * xy.y + 1u];
+            float dy = fb[WS].f[p.e + 3u * xy.y + 2u];
+            float a = fb[WS].f[p.b + (y0 * 48u + x0) * 1152u + ch];
+            float b = fb[WS].f[p.b + (y0 * 48u + x1) * 1152u + ch];
+            float c = fb[WS].f[p.b + (y1 * 48u + x0) * 1152u + ch];
+            float d = fb[WS].f[p.b + (y1 * 48u + x1) * 1152u + ch];
+            precise float value = a * (1.0 - dx) * (1.0 - dy) + b * dx * (1.0 - dy) + c * (1.0 - dx) * dy + d * dx * dy;
+            precise float sum = fb[WS].f[p.a + t] + value;
+            fb[WS].f[p.a + t] = sum;
+        }
+    } else if (OP == PATCHES) {
+        // im2col for the 16x16 patch convolution, k = c * 256 + ky * 16 + kx.
+        uint total = p.n * 768u;
+        for (uint t = gl_GlobalInvocationID.x; t < total; t += stride) {
+            uint s = t / 768u, k = t - s * 768u;
+            uvec2 xy = patch_xy(s);
+            uint c = k >> 8, ky = (k >> 4) & 15u, kx = k & 15u;
+            float value = fb[WS].f[p.a + (c * p.c + xy.y * 16u + ky) * p.d + xy.x * 16u + kx];
+            if (p.e != 0u) value = half_round(value);
+            fb[WS].f[p.b + t] = value;
+        }
+    }
+}

@@ -188,6 +188,20 @@ static VALUE r_output(VALUE self, VALUE ctx, VALUE offset, VALUE bytes) {
     return Qnil;
 }
 
+static VALUE r_copy_host(VALUE self, VALUE ctx, VALUE host, VALUE device, VALUE bytes, VALUE flags) {
+    citron_copy_host(gpu(ctx), NUM2ULL(host), NUM2ULL(device), NUM2UINT(bytes), NUM2UINT(flags));
+    return Qnil;
+}
+
+static VALUE r_transfer_join(VALUE self, VALUE ctx) {
+    citron_transfer_join(gpu(ctx));
+    return Qnil;
+}
+
+static VALUE r_restart(VALUE self, VALUE ctx) {
+    return INT2NUM(citron_restart(gpu(ctx)));
+}
+
 static VALUE r_bind_shared_buffer(VALUE self, VALUE dst, VALUE binding, VALUE src) {
     return INT2NUM(citron_bind_shared_buffer(gpu(dst), NUM2UINT(binding), gpu(src)));
 }
@@ -321,6 +335,9 @@ void citron_init_compute(VALUE citron) {
     rb_define_singleton_method(mod, "run_draft", r_run_draft, 2);
     rb_define_singleton_method(mod, "input", r_input, 3);
     rb_define_singleton_method(mod, "output", r_output, 3);
+    rb_define_singleton_method(mod, "copy_host", r_copy_host, 5);
+    rb_define_singleton_method(mod, "transfer_join", r_transfer_join, 1);
+    rb_define_singleton_method(mod, "restart", r_restart, 1);
     rb_define_singleton_method(mod, "bind_shared_buffer", r_bind_shared_buffer, 3);
     rb_define_singleton_method(mod, "link", r_link, 5);
     rb_define_singleton_method(mod, "add_kernel", r_add_kernel, 3);

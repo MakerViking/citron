@@ -20,6 +20,7 @@ These figures come from a 16K-token prompt with greedy decoding and prefill batc
 
 - **Context:** Citron sizes the context to the free VRAM when it starts. A desktop running on the same card uses about 1.8 GiB, which leaves room for about 53K tokens. With the display on the integrated GPU, the card is free for 213K tokens, or 172K with the drafter loaded.
 - **DFlash2 is lossless:** greedy output with the drafter is byte-identical to greedy output without it.
+- **Image input** (`--mmproj`): the GPU image encoder takes 0.1 s for a 512² image, 0.3 s for 1024×768 and 1.4 s for a 1920×1080 screenshot (llama.cpp's CPU encoder: 0.8 s, 5 s and 17 s). It adds under 5 MiB of VRAM, so the fitted context does not change. It needs about 0.9 GB more RAM, plus 0.9 GB of pinned memory after the first image.
 - **Earlier setup for comparison:** llama.cpp (Vulkan, UD-Q3_K_XL, 6 MoE layers on the CPU) on the same machine decoded at about 44 tok/s with a 32K context.
 
 [benchmark.md](benchmark.md) holds upstream's RX 7900 XTX benchmarks. It has not been updated for this card.
@@ -35,6 +36,13 @@ These figures come from a 16K-token prompt with greedy decoding and prefill batc
 - `CITRON_MATRIX=0` or `1` forces either path, which is useful for testing.
 - Uses prefill batch 1024 when the GPU has no matrix cores.
 - Fits the default context to the VRAM budget (`VK_EXT_memory_budget`), counting the DFlash2 verifier and drafter when `--draft` is set (`lib/citron/fit.rb`).
+
+**Image input**
+- `--mmproj` loads Qwen4's vision projector. The server accepts OpenAI `image_url` parts as `data:` URIs (PNG, JPEG, GIF, BMP, WebP), and the CLI takes `--image FILE`.
+- Interleaved M-RoPE for image rows, matching llama.cpp. Text-only prompts reduce to the old 1-D rope, so text output is byte-identical to before, with and without `--draft`.
+- A GPU vision encoder streams its weights from host memory and borrows the prefill workspace, so it uses almost no VRAM. llama.cpp's CPU encoder (libmtmd, bit-exact with llama.cpp) is the fallback.
+- The prompt cache and a 256 MiB embedding cache key images by their SHA-256 and by the encoder that produced them, so two images are never mixed up.
+- Checked against a llama.cpp CPU reference on single images, two images and images larger than one prefill batch. Hostile images (decompression bombs, huge progressive JPEGs) are refused before decoding.
 
 **Correctness fixes**
 - **Temporary-memory aliasing race.** Temporaries were packed using per-op lifetimes, but fused row units read one buffer while writing another that shared the same address. On some prefill batch sizes this caused NaNs and nondeterministic output. Packing now accounts for every schedule: decode, prefill, tails and verify. Reported upstream as [kazuho/citron#6](https://github.com/kazuho/citron/issues/6).
@@ -126,6 +134,7 @@ echo 'Describe this image.' | bin/citron --model "$model" --mmproj "$mmproj" --i
 [`contrib/6900xt/opencode.json`](contrib/6900xt/opencode.json) is a ready-made OpenCode provider. Merge it into `~/.config/opencode/opencode.json`.
 - **Model key:** must equal the model's GGUF name, `Qwen4 35B A3B GSQ-RCO`, because the server rejects any other model name.
 - **Reasoning levels:** the provider maps OpenCode's variants to `off`, `low`, `high` and `xhigh`. Pick one with `Ctrl+T`.
+- **Images:** the model entry sets `attachment: true` and `modalities.input` to text and image, so pasted screenshots and `opencode run "…" -f image.png` reach the model. The server must run with `--mmproj`.
 
 ## Upstream
 

@@ -13,7 +13,7 @@
           "tool_call": true,
           "reasoning": true,
           "limit": {
-            "context": 172032,
+            "context": 163840,
             "output": 32768
           },
           "variants": {
@@ -29,6 +29,16 @@
             "xhigh": {
               "reasoningEffort": "xhigh"
             }
+          },
+          "attachment": true,
+          "modalities": {
+            "input": [
+              "text",
+              "image"
+            ],
+            "output": [
+              "text"
+            ]
           }
         }
       }

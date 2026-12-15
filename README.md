@@ -96,6 +96,17 @@ bin/citron --listen --model "$model" --draft "$draft"
 echo 'What is the purpose of HTTP caching?' | bin/citron --model "$model"
 ```
 
+**Image input.** Add `--mmproj PATH` with the model's vision projector GGUF (a `clip` mmproj without deepstack, for example `Qwen4-35B-A3B-mmproj-BF16.gguf`):
+
+```sh
+bin/citron --listen --model "$model" --draft "$draft" --mmproj "$mmproj"
+echo 'Describe this image.' | bin/citron --model "$model" --mmproj "$mmproj" --image photo.jpg
+```
+
+- **API:** `image_url` parts with `data:` URIs (PNG, JPEG, GIF, BMP, WebP) in user and tool messages. Remote and `file:` URLs are rejected. At most 16 images per request, 20 MiB per image, 64 MiB per request body.
+- **CLI:** each `<__media__>` in the prompt takes the next `--image`; a plain prompt without markers gets the images before its text, as with `llama-mtmd-cli`.
+- **Encoder:** on the GPU (about 0.15 s for a 640×480 photo), inside the prefill workspace, with its weights in pinned host memory (0.94 GB). It falls back to the llama.cpp CPU encoder (about 0.9 GB of RAM, always loaded) when the workspace is too small or the GPU encoder fails. `--image-cache MIB` sets the host RAM for encoded images (default 256).
+
 - **Reasoning effort:** defaults to `high`. Choose one with `--reasoning off|low|high|xhigh`. The API also accepts only these four values; other values such as `medium` are rejected.
 - **Server address:** the server binds to loopback and has no authentication.
 - **All options:** see `bin/citron --help`.

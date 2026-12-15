@@ -143,8 +143,8 @@ static int sniff(const unsigned char *p, size_t n, enum format *format) {
     return 1;
 }
 
+// bytes must already be a String (callers run StringValue on their own variable).
 static Header read_header(VALUE bytes) {
-    StringValue(bytes);
     const unsigned char *p = (const unsigned char *)RSTRING_PTR(bytes);
     long n = RSTRING_LEN(bytes);
     Header h = {0};
@@ -180,6 +180,7 @@ static VALUE vision_grid(VALUE self, VALUE bytes, VALUE min_tokens, VALUE max_to
     (void)self;
     int lo = NUM2INT(min_tokens), hi = NUM2INT(max_tokens), nx, ny;
     check_tokens(lo, hi);
+    StringValue(bytes);
     Header h = read_header(bytes);
     token_grid(h.width, h.height, lo, hi, &nx, &ny);
     return rb_ary_new_from_args(2, INT2NUM(nx), INT2NUM(ny));
@@ -188,6 +189,7 @@ static VALUE vision_grid(VALUE self, VALUE bytes, VALUE min_tokens, VALUE max_to
 // Citron::Vision.info(bytes) -> [format, width, height], from the header alone.
 static VALUE vision_info(VALUE self, VALUE bytes) {
     (void)self;
+    StringValue(bytes);
     Header h = read_header(bytes);
     return rb_ary_new_from_args(3, ID2SYM(rb_intern(format_names[h.format])), INT2NUM(h.width), INT2NUM(h.height));
 }
@@ -609,6 +611,7 @@ static VALUE finish_job(VALUE arg) {
 
 static VALUE start_job(VALUE self, VALUE bytes, int preprocess) {
     Vision *v = open_vision(self);
+    StringValue(bytes);
     Header header = read_header(bytes);
     int expected = 0;
     if (!atomic_compare_exchange_strong(&v->busy, &expected, 1))

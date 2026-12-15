@@ -105,7 +105,22 @@ class ImageEncoderTest < Minitest::Test
       assert_match(/GPU image encoder failed \(RuntimeError: device lost\)/, log)
       assert_equal ['cpu', 1, 16 * 4 * 4], [e.last_backend, @cpu.encodes, media.embeddings.bytesize]
       assert_equal 'cpu', e.backend(4, 4)
-      # Stays disabled on the next graph as well, so "gpu" never names CPU rows.
+      # Stays off for this graph (later images of the request go to the CPU).
+      e.window { e.encode(image) }
+      assert_equal [1, 2], [GPU.created, @cpu.encodes]
+      # The next graph tries the GPU again, under a new name: rows labelled
+      # "gpu:<bytes>" by the failing request may be CPU rows.
+      GPU.fail = false
+      e.attach(parent: :ctx2, workspace_bytes: WORKSPACE)
+      assert_equal "gpu:#{WORKSPACE}~1", e.backend(4, 4)
+      e.window { e.encode(image) }
+      assert_equal ["gpu:#{WORKSPACE}~1", 2, 2], [e.last_backend, GPU.created, @cpu.encodes]
+    end
+  end
+
+  def test_forced_cpu_stays_on_the_cpu_after_attach
+    with_gpu do
+      e = Citron::Images.stub(:open_vision, @cpu) { Citron::ImageEncoder.new('mmproj.gguf', nil, gpu: false) }
       e.attach(parent: :ctx, workspace_bytes: WORKSPACE)
       assert_equal 'cpu', e.backend(4, 4)
     end

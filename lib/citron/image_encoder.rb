@@ -23,10 +23,12 @@ module Citron
   # serve every image up to the token cap, and VisionGPU.fits?(nx, ny);
   # otherwise CPU. The two backends agree only within tolerance, so callers
   # that cache encoder output (the embedding LRU, the prompt cache) must key
-  # on #backend as well as on the image. If the GPU encoder ever fails at run
-  # time, the image falls back to the CPU and the GPU stays disabled for the
-  # rest of the process, so a backend name never stands for two different
-  # encoders' rows.
+  # on #backend as well as on the image. If the GPU encoder fails at run time,
+  # the image falls back to the CPU and the GPU stays off until the next
+  # attach (a graph rebuild). Rows labelled with the old GPU name may then
+  # hold CPU output (the images of the failing request), so the next GPU
+  # attachment gets a new name ('gpu:<bytes>~<failures>'): a backend name
+  # never stands for two different encoders' rows.
   #
   # GPU encodes are allowed only inside #window, which the caller opens after
   # the target graph is idle and before a prefill starts; the encoder also
@@ -37,7 +39,8 @@ module Citron
     def initialize(mmproj_path, model, gpu: ENV['CITRON_VISION_GPU'] != '0')
       @path = mmproj_path
       @cpu = Images.open_vision(mmproj_path, model)
-      @gpu_allowed = gpu
+      @gpu_wanted = @gpu_allowed = gpu
+      @failures = 0
       @gpu = nil
       @workspace_bytes = nil
       @window = false
@@ -54,6 +57,7 @@ module Citron
     # says whether no text submission is in flight.
     def attach(parent:, workspace_bytes:, lifetime: nil, idle: nil)
       detach
+      @gpu_allowed = @gpu_wanted
       @parent, @lifetime, @idle = parent, lifetime, idle
       @workspace_bytes = workspace_bytes if parent && @gpu_allowed && VisionGPU.usable?(workspace_bytes)
     end
@@ -67,7 +71,8 @@ module Citron
     # 'gpu:<workspace bytes>' or 'cpu': which encoder #encode uses for an
     # nx x ny grid under the current attachment.
     def backend(nx, ny)
-      @workspace_bytes && VisionGPU.fits?(nx, ny, @workspace_bytes) ? "gpu:#{@workspace_bytes}" : 'cpu'
+      return 'cpu' unless @workspace_bytes && VisionGPU.fits?(nx, ny, @workspace_bytes)
+      @failures.zero? ? "gpu:#{@workspace_bytes}" : "gpu:#{@workspace_bytes}~#{@failures}"
     end
 
     def gpu? = !@workspace_bytes.nil?
@@ -118,8 +123,9 @@ module Citron
         @last_backend = 'cpu'
         return @cpu.encode(bytes)
       rescue StandardError => e
-        warn "citron: GPU image encoder failed (#{e.class}: #{e.message}); using the CPU encoder from now on"
+        warn "citron: GPU image encoder failed (#{e.class}: #{e.message}); using the CPU encoder until the next graph build"
         @gpu_allowed = false
+        @failures += 1
         detach
         @last_backend = 'cpu'
         return @cpu.encode(bytes)

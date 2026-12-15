@@ -13,12 +13,17 @@ class PromptCacheTest < Minitest::Test
     def state_bytes = 16
     def kv_bytes(n) = 8*n
     def snapshot = position
+    def media=(list)
+      raise 'text target got images' unless list.empty?
+    end
     def rewind(n,state)
       raise 'wrong checkpoint' unless (state || 0) == n
       @tokens.slice!(n..)
       raise 'wrong attention rows' unless @rows.first(n) == @tokens
     end
-    def prefill(ids)
+    def prefill(ids, media: [])
+      raise 'text target got images' unless media.empty?
+      return if ids.empty?
       n = position
       @rows[n,ids.size] = ids
       @tokens.concat(ids)
@@ -34,25 +39,45 @@ class PromptCacheTest < Minitest::Test
   end
 
   # A target that also records what every attention row was written from: a
-  # token id, or [digest, image row, embedding values] for image rows.
+  # token id, or [digest, image row, embedding values] for image rows. It keeps
+  # the image list as sequence state with the engine's contract
+  # (Qwen4Verifier): prefill checks the images before its position against the
+  # KV's and adopts the request's list, rewind drops images at or after the
+  # rewind position, media= replaces the list for a transferred KV, and step
+  # takes no media but uses the live list (recorded per call).
   class MediaTarget < Target
-    attr_reader :calls
+    attr_reader :calls, :media
     def initialize
       super
       @calls = []
+      @layout = Citron::MRoPE::Layout.new([])
+      @media = []
+    end
+    def media=(list)
+      @layout = Citron::MRoPE::Layout.new(list)
+      @media = @layout.media
     end
     def rewind(n,state)
       raise 'wrong checkpoint' unless (state || 0) == n
+      @layout = @layout.before(n)
+      @media = @layout.media
       @tokens.slice!(n..)
       raise 'wrong attention rows' unless @rows.first(n).map { |r| r.is_a?(Array) ? Citron::IMAGE_PAD : r } == @tokens
     end
     def image_rows = @rows.each_with_index.select { |r,_| r.is_a?(Array) }.to_h { |r,s| [s,r] }
-    def prefill(ids, media: nil)
+    def prefill(ids, media: [])
+      layout = Citron::MRoPE::Layout.new(media)
+      unless layout.signature(position) == @layout.signature(position)
+        raise ArgumentError, 'images before the prefill position differ from the cached sequence'
+      end
+      @layout = layout
+      @media = layout.media
+      return if ids.empty?
       @calls << [:prefill, position, ids.size, media]
       n = position
       ids.each_with_index do |id,k|
         s = n+k
-        m = media&.find { |x| x.range.cover?(s) }
+        m = media.find { |x| x.range.cover?(s) }
         if m
           raise 'image row without IMAGE_PAD' unless id == Citron::IMAGE_PAD
           raise "missing embeddings for slot #{s}" unless m.embeddings
@@ -63,10 +88,10 @@ class PromptCacheTest < Minitest::Test
         end
       end
       @tokens.concat(ids)
-      yield n,ids.size
+      yield n,ids.size if block_given?
     end
-    def step(id, media: nil)
-      @calls << [:step, position, 1, media]
+    def step(id)
+      @calls << [:step, position, 1, @layout.signature(position+1)]
       @rows[position] = id
       @tokens << id
       [id,0.0].pack('L<e')
@@ -305,24 +330,73 @@ class PromptCacheTest < Minitest::Test
     end
   end
 
-  def test_text_only_calls_do_not_pass_media
+  def test_text_only_calls_pass_no_media
     with_cache(target: MediaTarget) do |cache|
       warm(cache,[1,2,3,4])
-      assert_equal [[:prefill,0,3,nil]], @target.calls
+      assert_equal [[:prefill,0,3,[]]], @target.calls
     end
   end
 
-  def test_step_gets_media
+  def step_images(cache, ids, spec, key)
+    list = media(spec)
+    embed = ->(i) { embeddings(list[i].digest, list[i].rows) }
+    Citron::Vocab.stub(:eog?, true) do
+      cache.generate(ids,1,sampling:Citron::Sampling.new(temperature:0),seed:1,reuse:true,key:key,media:list,embed:embed) { }
+    end
+    kind, pos, _, images = @target.calls.last
+    assert_equal [:step, ids.size-1], [kind, pos]
+    images.map(&:last)
+  end
+
+  def test_step_uses_the_prefilled_images
     with_cache(target: MediaTarget) do |cache|
       ids, a = image_prompt(4, [['A',2,1]])
-      list = media(a)
-      embed = ->(i) { embeddings(list[i].digest, list[i].rows) }
+      assert_equal ['A'], step_images(cache, ids, a, nil)
+    end
+  end
+
+  # Regression: a parked session whose whole prompt is cached (no prefill
+  # rows) must step with its own images, not the previously live session's.
+  def test_restored_session_with_a_full_hit_steps_with_its_own_images
+    # The same sampling configuration throughout, so the graph is never rebuilt.
+    @sampling = Citron::Sampling.new(temperature:0)
+    with_cache(target: MediaTarget) do |cache|
+
+      ids, x = image_prompt(10, [['X',3,3]])
+      _, y = image_prompt(10, [['Y',3,3]])
+      assert_equal 0, warm_images(cache,ids,x,'A')
+      assert_equal 0, warm_images(cache,ids,y,'B')
+      target = @target
+      @target.calls.clear
+      assert_equal ['X'], step_images(cache, ids, x, 'A')
+      assert_equal ids.size-1, cache.cached_tokens
+      refute @target.calls.any? { |c| c[0] == :prefill }
+      assert_image_rows(x)
+      # And the other way round, now that B is the parked one.
+      assert_equal ['Y'], step_images(cache, ids, y, 'B')
+      assert_equal ids.size-1, cache.cached_tokens
+      # Automatic (keyless) restore as well.
+      assert_equal 0, warm_images(cache,ids,x)
+      assert_equal 0, warm(cache,[7,8,9,10])
+      assert_equal ['X'], step_images(cache, ids, x, nil)
+      assert_equal ids.size-1, cache.cached_tokens
+      assert_same target, @target
+    end
+  end
+
+  # A restored text-only session never keeps the previous session's images.
+  def test_restored_text_session_has_no_images
+    with_cache(target: MediaTarget) do |cache|
+      ids, x = image_prompt(10, [['X',3,3]])
+      text = Array.new(ids.size) { |i| 100+i }
+      @sampling = Citron::Sampling.new(temperature:0)
+      assert_equal 0, warm(cache,text,'T')
+      assert_equal 0, warm_images(cache,ids,x,'I')
       Citron::Vocab.stub(:eog?, true) do
-        cache.generate(ids,1,sampling:Citron::Sampling.new(temperature:0),seed:1,reuse:true,media:list,embed:embed) { }
+        cache.generate(text,1,sampling:Citron::Sampling.new(temperature:0),seed:1,reuse:true,key:'T') { }
       end
-      kind, pos, _, passed = @target.calls.last
-      assert_equal [:step, ids.size-1], [kind, pos]
-      assert_same list, passed
+      assert_equal ids.size-1, cache.cached_tokens
+      assert_equal [:step, text.size-1, 1, []], @target.calls.last
     end
   end
 

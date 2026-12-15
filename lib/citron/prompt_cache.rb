@@ -43,8 +43,9 @@ module Citron
     # media lists the prompt's images with absolute slots (see Citron::Media). embed
     # is called as embed.(i) for each media[i] that is not entirely inside the reused
     # prefix and must return its embedding rows; it is not called for the others.
-    # Every target call gets the whole list as media: (only when it is nonempty, so
-    # text-only calls are unchanged).
+    # Every target prefill gets the whole list as media: (empty for text, which
+    # is the engine's default). Decode calls (step, DFlash2) take no media: they
+    # use the layout the last prefill adopted.
     def generate(ids, limit, sampling:, seed:, reuse:, key: nil, timings: nil, media: [], embed: nil, &emit)
       sampling = sampling.for_generation(@vocab, ids)
       bind(sampling,ids.size-1)
@@ -72,7 +73,13 @@ module Citron
       end
       encoding = false
       @media = history
-      images = media.empty? ? {} : {media: media}
+      # The engine keeps the image layout as sequence state: prefill adopts the
+      # request's full list after checking that the images before the current
+      # position are the ones in the KV. This call does that check (and adopts
+      # the list) even when the whole prompt is cached and nothing is prefilled,
+      # so a step can never use another sequence's images. With no images it
+      # dispatches nothing.
+      @target.prefill([], media: media)
       @drafter&.flush_injection
       while @target.position < boundary
         pos = @target.position
@@ -81,7 +88,7 @@ module Citron
           # Everything before this suffix falls out of the drafter's sliding window.
           @drafter.rewind(nil)
         end
-        @target.prefill(ids.slice(pos,stop-pos), **images) do |first,n|
+        @target.prefill(ids.slice(pos,stop-pos), media: media) do |first,n|
           next unless @drafter
           offset = [stop-2048-first,0].max
           retained = [n-2048,0].max
@@ -98,20 +105,20 @@ module Citron
 
       rng = Random.new(seed)
       @target.langfix_phase = LangFixPhase.new(@vocab,ids) if @langfix
-      row = @target.step(ids.last, **images)
+      row = @target.step(ids.last)
       token = sampling.sample(row,rng)
       timings&.finish_prompt
       if @drafter
         @drafter.inject(boundary,1,defer:true)
         adaptive = DFlash2::AdaptiveWindow.new if sampling.greedy_throughout?
         DFlash2.decode(@target,@drafter,@vocab,token,limit,@capacity,8,sampling,rng,
-                       Random.new(seed ^ 0x85ebca6b),0.35,adaptive,**images,&emit)
+                       Random.new(seed ^ 0x85ebca6b),0.35,adaptive,&emit)
       else
         limit.times do |i|
           break if Vocab.eog?(@vocab,token)
           yield token
           sampling = sampling.after_token(token)
-          token = sampling.sample(@target.step(token, **images),rng) if i+1 < limit
+          token = sampling.sample(@target.step(token),rng) if i+1 < limit
         end
       end
     rescue StandardError
@@ -179,6 +186,10 @@ module Citron
         park unless key && key == @key
         @target.transfer_kv(position,best.kv)
         @target.tokens.replace(best.tokens.first(position))
+        # The KV now holds the parked sequence: give the engine its images
+        # before the rewind, which drops those at or after position and
+        # rebuilds the penalty history without image rows.
+        @target.media = best.media
         @media = best.media.select { |m| m.slot < position }
         target_state,draft_state = if position == best.tokens.size
                                      [best.target,best.draft]

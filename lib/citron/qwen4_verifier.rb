@@ -286,6 +286,19 @@ module Citron
       @layout = MRoPE::Layout.new(list)
     end
 
+    # No text submission is in flight or half done: no prefill is running
+    # (its batches may leave rows for the caller's block in the shared
+    # workspace) and no verification awaits its commit. Only then may another
+    # context borrow the prefill workspace (Citron::VisionGPU).
+    def idle? = !@prefilling && !@pending
+
+    # [context, bytes] of the shared prefill workspace (every group with one
+    # shares it, so any of them can be the parent), or nil without one.
+    def workspace
+      graph, ctx, = @active.find { |g,_,_| g.workspace_bytes }
+      [ctx, graph.workspace_bytes] if graph
+    end
+
     def state_bytes = @active.sum { |g,_,_| g.zero.sum { |_,words| words*4 } }
     def kv_bytes(tokens) = @active.sum { |g,_,_| g.kv_bytes(tokens) }
 
@@ -337,6 +350,7 @@ module Citron
       @layout = layout.check(ids,@position)
       offset = 0
       widths = [[@batch,1]] + @active.first.first.tail_modes + [[1,0]]
+      @prefilling = true
       widths.each do |width,mode|
         while offset+width <= ids.size
           forward(ids.slice(offset,width),mode,false)
@@ -344,6 +358,8 @@ module Citron
           offset += width
         end
       end
+    ensure
+      @prefilling = false
     end
 
     def accumulate_prefill_times(sums)

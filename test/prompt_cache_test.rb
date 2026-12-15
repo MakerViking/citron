@@ -254,6 +254,31 @@ class PromptCacheTest < Minitest::Test
     end
   end
 
+  def test_parked_session_restores_inside_an_image
+    with_cache(target: MediaTarget) do |cache|
+      ids, a = image_prompt(8000, [['A',30,20]], 500, gap: 0)
+      assert_equal 0,warm_images(cache,ids,a,'K')
+      other, o = image_prompt(20, [['O',2,2]])
+      assert_equal 0,warm_images(cache,other,o,'L')
+      # K is parked with checkpoints at 8192 (inside A) and at its boundary.
+      edit = ids.dup
+      edit[-100] = -1
+      @target.calls.clear
+      assert_equal 8192,warm_images(cache,edit,a,'K')
+      assert_equal ['A'],@embedded
+      assert_equal 8192, @target.calls.find { |c| c[0] == :prefill }[1]
+      assert_image_rows(a)
+      # L, parked in turn, still holds its own image.
+      assert_equal other.size-1,warm_images(cache,other,o,'L')
+      assert_empty @embedded
+      assert_image_rows(o)
+      # Another image in K's place cannot use K's checkpoint inside A.
+      _, b = image_prompt(8000, [['B',30,20]], 500, gap: 0)
+      assert_equal 0,warm_images(cache,edit,b,'K')
+      assert_image_rows(b)
+    end
+  end
+
   def test_literal_image_pad_ids_never_match_an_image
     with_cache(target: MediaTarget) do |cache|
       ids, x = image_prompt(10, [['X',2,2]])

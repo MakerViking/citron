@@ -17,8 +17,12 @@
 # and gated (the normalized, gated core that feeds ssm_out), and conv (the
 # causal convolution output).
 #
-# Usage: check-verify-rows [--context-size N] [--prefill-batch N] [--widths 2,3,..] [--tap POINT] MODEL.gguf PROMPT.txt
-require_relative '../lib/citron/qwen4_verifier'
+# --media-embeddings FILE:NX:NY (repeatable) replaces each <__image__> in the
+# prompt with an image span (bin/citron's diagnostic format), so the rows after
+# an image, whose indexer pools may start inside it, are checked too.
+#
+# Usage: check-verify-rows [--context-size N] [--prefill-batch N] [--widths 2,3,..] [--tap POINT] [--media-embeddings FILE:NX:NY] MODEL.gguf PROMPT.txt
+require_relative '../lib/citron/generation'
 require 'optparse'
 $stdout.sync = true
 
@@ -27,12 +31,18 @@ capacity = 8192
 batch = nil
 widths = (2..8).to_a
 tap = 'hc_attn'
+images = []
 parser = OptionParser.new do |opts|
   opts.banner = "Usage: #{$0} [--context-size N] [--prefill-batch N] [--widths LIST] [--tap POINT] MODEL.gguf PROMPT.txt"
   opts.on('--prefill-batch N', Integer, 'Prompt batch width (default: the verifier default)') { |n| batch = n }
   opts.on('--context-size N', Integer, 'Context capacity in tokens (default 8192)') { |n| capacity = n }
   opts.on('--widths LIST', 'Verification widths, 2 to 8 (default all)') { |s| widths = s.split(',').map { |w| Integer(w) } }
   opts.on('--tap POINT', TAPS, "Probe in each layer: #{TAPS.join(', ')}") { |t| tap = t }
+  opts.on('--media-embeddings FILE:NX:NY', 'Image embeddings for the next <__image__> in the prompt') do |v|
+    file, nx, ny = v.match(/\A(.+):([0-9]+):([0-9]+)\z/)&.captures
+    raise OptionParser::InvalidArgument, 'expected FILE:NX:NY' unless file
+    images << [file, nx.to_i, ny.to_i]
+  end
 end
 begin
   parser.parse!
@@ -112,7 +122,8 @@ path, prompt = ARGV
 model = Citron::GGUF.new(path)
 vocab = Citron::Vocab.open(path)
 begin
-  ids = Citron::Vocab.tokens(vocab, File.binread(prompt))
+  text = File.binread(prompt)
+  ids, media = images.empty? ? [Citron::Vocab.tokens(vocab, text), []] : Citron::Generation.image_prompt(vocab, text, images)
   suffix = Citron::Vocab.tokens(vocab, "HTTP/2 flow control applies to both stream and connection windows. " * 8)
 ensure
   Citron::Vocab.close(vocab)
@@ -120,6 +131,11 @@ end
 layers = model.metadata.fetch('qwen4exp.block_count') - model.metadata.fetch('qwen4exp.nextn_predict_layers')
 batch ||= Citron::Qwen4.prefill_batch(ids.size, model: model, capacity: capacity, verifier: true)
 puts "prompt #{ids.size} tokens, batch #{batch}, context #{capacity}, tap #{TAP}"
+media.each do |m|
+  # A row at slot s with s%4 == 3 rotates its pooled key at slot s-3.
+  straddle = (ids.size...ids.size+8).select { |s| s%4 == 3 && s-3 < m.slot+m.rows }
+  puts "image #{m.nx}x#{m.ny} at slots #{m.slot}...#{m.slot+m.rows}#{straddle.empty? ? '' : ", verification pools from slots #{straddle.map { |s| s-3 }.join(',')} start inside it"}"
+end
 
 def taps(v, rows)
   v.instance_variable_get(:@active).filter_map do |g, _, arena|
@@ -132,7 +148,7 @@ end
 
 failures = 0
 Citron::Qwen4Verifier.open(model, capacity, batch: batch, taps: (0...layers).to_a) do |v|
-  v.prefill(ids)
+  v.prefill(ids, media: media)
   offset = 0
   widths.each do |width|
     tokens = suffix.slice(offset, width)

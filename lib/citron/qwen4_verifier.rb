@@ -1,4 +1,5 @@
 require_relative 'qwen4_prompt_graph'
+require_relative 'mrope'
 
 module Citron
   # All widths share a single set of weights, KV caches and recurrent state.
@@ -243,9 +244,10 @@ module Citron
       end
       embedding = Qwen4Embedding.new(model)
       lifetime&.defer { embedding.close }
+      images = MRoPE.supports?(model)
       bind = lambda do |active,device|
         if active.size == groups.size
-          work.call(new(active,embedding,capacity,candidates,device,batch,sampling,track: !!lifetime))
+          work.call(new(active,embedding,capacity,candidates,device,batch,sampling,track: !!lifetime,images:images))
         else
           g = groups.fetch(active.size)
           prev = [active.last[1],active.last[0].output] unless active.empty?
@@ -259,9 +261,11 @@ module Citron
       embedding&.close unless lifetime
     end
 
-    def initialize(active, embedding, capacity, candidates, device, batch, sampling=nil, track: false)
+    def initialize(active, embedding, capacity, candidates, device, batch, sampling=nil, track: false, images: false)
       @active, @embedding, @capacity, @candidates, @device = active, embedding, capacity, candidates, device
       @batch = batch
+      @images = images
+      @layout = MRoPE::Layout.new([])
       @chain = active.map { |_,ctx,_| ctx }
       @tokens = [] if track
       @initial_history = embedding.checkpoint if track
@@ -271,6 +275,16 @@ module Citron
 
     attr_reader :tokens
     attr_writer :langfix_phase
+
+    # The images of the live sequence (Citron::Media, absolute slots), which
+    # place the rope positions of every later row.
+    def media = @layout.media
+
+    # Restore the images of a sequence whose KV was transferred in (a parked
+    # session); rewind then drops those at or after its position.
+    def media=(list)
+      @layout = MRoPE::Layout.new(list)
+    end
 
     def state_bytes = @active.sum { |g,_,_| g.zero.sum { |_,words| words*4 } }
     def kv_bytes(tokens) = @active.sum { |g,_,_| g.kv_bytes(tokens) }
@@ -292,6 +306,7 @@ module Citron
 
     def rewind(position, snapshot)
       raise ArgumentError, "missing checkpoint at #{position}" if position.positive? && !snapshot
+      @layout = @layout.before(position)
       states, history = snapshot
       reader = states&.each
       @active[0...-1].each do |g,_,arena|
@@ -301,15 +316,25 @@ module Citron
       @tokens.slice!(position..)
       @position = position
       @embedding.restore(history || @initial_history)
-      @penalty_history = @tokens.last(Sampling::HISTORY) if @penalty_history
+      @penalty_history = @layout.recent_text(@tokens,0,Sampling::HISTORY) if @penalty_history
       @pending = @deferred_restore = nil
     end
 
     def active_weight_bytes(gguf: false) = @active.sum { |g,_,_| g.active_weight_bytes(gguf:gguf) }
 
-    def prefill(ids)
+    # ids continue the sequence at slot @position. media lists every image of
+    # the sequence with absolute slots: images before @position must match
+    # the ones already in the KV (embeddings may be nil there), and images
+    # with rows in ids need embeddings. The list then places all later rows.
+    def prefill(ids, media: [])
       raise 'pending verification' if @pending
       raise RangeError, 'prompt exceeds context' if @position+ids.size > @capacity
+      layout = MRoPE::Layout.new(media)
+      raise ArgumentError, 'this model does not support images' if !@images && !layout.empty?
+      unless layout.signature(@position) == @layout.signature(@position)
+        raise ArgumentError, 'images before the prefill position differ from the cached sequence'
+      end
+      @layout = layout.check(ids,@position)
       offset = 0
       widths = [[@batch,1]] + @active.first.first.tail_modes + [[1,0]]
       widths.each do |width,mode|
@@ -356,6 +381,7 @@ module Citron
     # the sampled replacement or bonus pending as the next round's anchor.
     def verify(ids, minimum_keep: 0)
       raise 'pending verification' if @pending
+      text_rows(ids.size)
       mode = Qwen4VerifierGraph::WIDTH_MODES.fetch(ids.size)
       raise RangeError, 'verification exceeds context' if @position+ids.size > @capacity
       raise RangeError, 'invalid minimum prefix' unless minimum_keep.between?(0,ids.size)
@@ -389,6 +415,7 @@ module Citron
 
     def step(id)
       raise 'pending verification' if @pending
+      text_rows(1)
       forward([id],0,true).first
     end
 
@@ -406,13 +433,20 @@ module Citron
       @deferred_restore = nil
     end
 
+    # Decode and verification rows sample from their logits, so they are text.
+    def text_rows(count)
+      return if @layout.empty?
+      raise ArgumentError, 'decode rows cannot be image rows' if count.times.any? { |i| @layout.image?(@position+i) }
+    end
+
     def forward(ids,mode,head,checkpoint:false)
       raise RangeError, 'input exceeds context' if @position+ids.size > @capacity
-      @embedding.write_inputs(@active,ids)
+      @embedding.write_inputs(@active,ids,start:@position,media:@layout.media)
       positions = (@position...@position+ids.size).to_a.pack('L<*')
+      rope = @layout.rows(@position,ids.size)
       @active.each do |g,_,arena|
         next if !head && g==@active.last.first
-        arena[g.position*4,positions.bytesize] = positions
+        g.write_rows(arena,positions,rope)
       end
       if @penalty_history
         if head
@@ -420,7 +454,9 @@ module Citron
           history = graph.write_penalty_history(arena,@penalty_history,ids)
           @penalty_history = history unless @pending
         else
-          @penalty_history = (@penalty_history + ids.last(Sampling::HISTORY)).last(Sampling::HISTORY)
+          # Image rows stay out of the penalty history (llama-server).
+          recent = @layout.recent_text(ids,@position,Sampling::HISTORY)
+          @penalty_history = (@penalty_history + recent).last(Sampling::HISTORY)
         end
       end
       if head && @langfix_phase

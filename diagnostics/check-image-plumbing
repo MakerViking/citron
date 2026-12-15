@@ -1,0 +1,58 @@
+#!/usr/bin/env ruby
+# Plumbing identity for image rows: present a span of a text prompt as an
+# "image" whose embeddings are the span's own token embeddings, keeping the
+# span's real token ids for PLE and zero rope deltas. Greedy output must then
+# equal the plain text run token for token. This exercises the embedding
+# injection (row offsets, all four streams) across prefill batches, tails and
+# scalar steps, and the rope-row writes, against the text path.
+#
+# Usage: tools/gpu.sh diagnostics/check-image-plumbing MODEL.gguf PROMPT [BATCHES] [FIRST] [ROWS] [LIMIT] [DRAFT]
+#   PROMPT: a raw user message (formatted with reasoning off)
+#   BATCHES: comma-separated prefill widths (default 1024,64), FIRST/ROWS: span (default 30, 200)
+#   DRAFT: a DFlash2 drafter, to run the verifier path instead
+ENV['CITRON_DIAGNOSTIC_ZERO_MROPE'] = '1'
+require_relative '../lib/citron'
+
+abort "usage: #{$0} MODEL.gguf PROMPT [BATCHES] [FIRST] [ROWS] [LIMIT] [DRAFT]" unless ARGV.size.between?(2, 7)
+path, prompt = ARGV
+batches = (ARGV[2] || '1024,64').split(',').map { |b| Integer(b) }
+first = Integer(ARGV[3] || 30)
+count = Integer(ARGV[4] || 200)
+limit = Integer(ARGV[5] || 64)
+draft = ARGV[6]
+
+module Citron
+  module MRoPE
+    class Layout
+      # The span keeps its real ids, so skip the <|image_pad|> check.
+      def check(_ids, _start, width: 2048) = self
+    end
+  end
+end
+
+model = Citron::GGUF.new(path)
+vocab = Citron::Vocab.open(path)
+# No penalties: the image span is (correctly) left out of the penalty history.
+sampling = Citron::Sampling.new(reasoning: 'off', temperature: 0, presence_penalty: 0.0)
+ids = Citron::Vocab.tokens(vocab, sampling.format_prompt(File.binread(prompt)))
+abort "prompt has #{ids.size} tokens; the span needs #{first + count + 1}" if first + count >= ids.size
+reader = Citron::Qwen4Embedding.new(model)
+packed, = reader.tokens(ids[first, count])
+reader.close
+row = 2048 * 4
+embeddings = (0...count).map { |i| packed.byteslice(i * 4 * row, row) }.join
+media = [Citron::Media.new(slot: first, nx: count, ny: 1, embeddings: embeddings)]
+failed = false
+batches.each do |batch|
+  outputs = [[], media].map do |m|
+    out = []
+    Citron::Generation.generate(model, vocab, ids, limit, media: m, sampling: sampling, capacity: 8192, prefill_batch: batch, draft: draft) { |id| out << id }
+    out
+  end
+  same = outputs[0] == outputs[1]
+  failed ||= !same
+  puts "#{draft ? 'DFlash2 ' : ''}batch #{batch}: #{ids.size} prompt tokens, image span #{first}...#{first + count}, #{outputs[0].size} tokens: " \
+       "#{same ? 'identical' : "DIFFERENT from token #{outputs[0].zip(outputs[1]).index { |a, b| a != b }}"}"
+end
+Citron::Vocab.close(vocab)
+exit(failed ? 1 : 0)

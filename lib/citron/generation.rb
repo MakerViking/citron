@@ -1,13 +1,19 @@
 require_relative 'qwen4_prompt_graph'
 require_relative 'dflash2'
 require_relative 'fit'
+require_relative 'mrope'
 
 module Citron
   module Generation
     extend self
 
+    # Diagnostic: image embeddings in the golden format (int32 rows, int32
+    # width, float32 rows x width) replace each IMAGE_MARKER in the prompt.
+    IMAGE_MARKER = '<__image__>'
+
     def run(path, prompt, limit=nil, context_size: nil, gpu_index: nil, draft: nil, langfix: false, looped: nil, sampling: nil,
-            seed: draft ? 42 : 1, prefill_batch: nil, dflash2_confidence: nil, dflash2_width: nil, dflash2_adaptive: nil, **sampling_options)
+            seed: draft ? 42 : 1, prefill_batch: nil, dflash2_confidence: nil, dflash2_width: nil, dflash2_adaptive: nil,
+            media_embeddings: [], **sampling_options)
       text = prompt.respond_to?(:read) ? prompt.read : File.binread(prompt)
       sampling ||= Sampling.for_prompt(text, draft: draft, **sampling_options)
       start = clock
@@ -16,8 +22,12 @@ module Citron
       capacity = context_size || fit_context(model, prefill_batch, draft: draft, looped: looped)
       validate_model(model, capacity)
       vocab = Vocab.open(path)
-      ids = Vocab.tokens(vocab, sampling.format_prompt(text))
-      generate(model, vocab, ids, limit, sampling: sampling, capacity: capacity, draft: draft, langfix: langfix, looped: looped,
+      if media_embeddings.empty?
+        ids, media = Vocab.tokens(vocab, sampling.format_prompt(text)), []
+      else
+        ids, media = image_prompt(vocab, sampling.format_prompt(text), media_embeddings)
+      end
+      generate(model, vocab, ids, limit, media: media, sampling: sampling, capacity: capacity, draft: draft, langfix: langfix, looped: looped,
                seed: seed, prefill_batch: prefill_batch, gpu_index: gpu_index, start: start,
                dflash2_width: dflash2_width, dflash2_confidence: dflash2_confidence, dflash2_adaptive: dflash2_adaptive) do |id|
         STDOUT.write(Vocab.piece(vocab,id))
@@ -37,16 +47,49 @@ module Citron
       capacity
     end
 
+    # Tokenize the text around each IMAGE_MARKER separately and insert
+    # <|vision_start|>, one <|image_pad|> per image row and <|vision_end|>.
+    def image_prompt(vocab, text, images)
+      pieces = text.split(IMAGE_MARKER, -1)
+      unless pieces.size == images.size+1
+        raise ArgumentError, "the prompt has #{pieces.size-1} #{IMAGE_MARKER} markers for #{images.size} --media-embeddings"
+      end
+      ids = []
+      media = []
+      pieces.each_with_index do |piece,i|
+        tokens = piece.empty? ? [] : Vocab.tokens(vocab, piece)
+        if tokens.any? { |id| [VISION_START,VISION_END,IMAGE_PAD].include?(id) }
+          raise ArgumentError, 'prompt text contains vision special tokens'
+        end
+        ids.concat(tokens)
+        next if i == images.size
+        path, nx, ny = images[i]
+        data = File.binread(path)
+        rows, width = data.unpack('l<2')
+        raise ArgumentError, "#{path}: expected #{nx}x#{ny} rows of 2048 floats" unless rows == nx*ny && width == 2048 && data.bytesize == 8+rows*width*4
+        ids << VISION_START
+        media << Media.new(slot: ids.size, nx: nx, ny: ny, digest: nil, embeddings: data.byteslice(8..))
+        ids.concat([IMAGE_PAD]*rows) << VISION_END
+      end
+      [ids, media]
+    end
+
     def validate_model(model, capacity)
       raise ArgumentError, 'expected a qwen4exp checkpoint' unless model.metadata['general.architecture'] == 'qwen4exp'
       maximum = model.metadata.fetch('qwen4exp.context_length')
       raise ArgumentError, "context size must be between 1 and #{maximum}" unless capacity.between?(1,maximum)
     end
 
-    def generate(model, vocab, ids, limit, sampling:, capacity:, draft: nil, langfix: false, looped: nil, seed: draft ? 42 : 1,
+    # media: the prompt's images (Citron::Media with slots into ids and embeddings).
+    def generate(model, vocab, ids, limit, sampling:, capacity:, media: [], draft: nil, langfix: false, looped: nil, seed: draft ? 42 : 1,
                  gpu_index: nil, prefill_batch: nil, dflash2_width: nil, dflash2_confidence: nil,
                  dflash2_adaptive: nil, start: clock, &emit)
       raise ArgumentError, 'expected a positive output limit' if limit && !limit.positive?
+      layout = MRoPE::Layout.new(media).check(ids, 0)
+      unless layout.empty?
+        MRoPE.check_model(model)
+        raise ArgumentError, 'the prompt must end with text' if layout.image?(ids.size-1)
+      end
       if !draft && [dflash2_confidence, dflash2_width, dflash2_adaptive].any? { |value| !value.nil? }
         raise ArgumentError, 'DFlash2 options require --draft'
       end
@@ -65,9 +108,9 @@ module Citron
       batch = prefill_batch || Qwen4.prefill_batch(ids.size, model: model, capacity: capacity, verifier: !!draft, looped: looped)
       looped = Weights.loop_adapter(looped) if looped
       if draft
-        speculative(model, vocab, ids, limit, draft, sampling, capacity, batch, seed, langfix: langfix, gpu_index: gpu_index, looped: looped, width: width, confidence: confidence, adaptive: adaptive, &emit)
+        speculative(model, vocab, ids, limit, draft, sampling, capacity, batch, seed, layout, langfix: langfix, gpu_index: gpu_index, looped: looped, width: width, confidence: confidence, adaptive: adaptive, &emit)
       else
-        ordinary(model, vocab, ids, limit, start, sampling, capacity, batch, seed, langfix: langfix, gpu_index: gpu_index, looped: looped, &emit)
+        ordinary(model, vocab, ids, limit, start, sampling, capacity, batch, seed, layout, langfix: langfix, gpu_index: gpu_index, looped: looped, &emit)
       end
     end
 
@@ -94,7 +137,7 @@ module Citron
       end
     end
 
-    def ordinary(model, vocab, ids, limit, start, sampling, capacity, batch, seed, langfix:, gpu_index:, looped:)
+    def ordinary(model, vocab, ids, limit, start, sampling, capacity, batch, seed, layout, langfix:, gpu_index:, looped:)
       layers = model.metadata.fetch('qwen4exp.block_count') - model.metadata.fetch('qwen4exp.nextn_predict_layers')
       embedding = Qwen4Embedding.new(model)
       graphs = Qwen4CompletionGraph.groups(model,0...layers,capacity,batch,looped:looped,prompt_tokens:ids.size-1,prompt_cache_layer:layers-1)
@@ -118,10 +161,11 @@ module Citron
         prefill_seconds = prompt_eval_seconds = nil
         widths.each do |width, mode|
           while width > 1 && pos+width < ids.size
-            embedding.write_inputs(active,ids.slice(pos,width))
+            embedding.write_inputs(active,ids.slice(pos,width),start:pos,media:layout.media)
             positions = (pos...pos+width).to_a.pack('L<*')
+            rope = layout.rows(pos,width)
             active[0...-1].each do |g,_,arena|
-              arena[g.position*4,positions.bytesize] = positions
+              g.write_rows(arena,positions,rope)
             end
             Compute.check(Compute.run_chain(chain,active.size-1,mode))
             collect_gpu_times(active[0...-1], :prompt_times, full_times) if full_times && mode == 1
@@ -133,16 +177,18 @@ module Citron
           end
         end
         id = ids[pos]
-        history = ids.last(Sampling::HISTORY+1)[0...-1] if sampling.penalties?
+        # Image rows stay out of the penalty history (llama-server).
+        history = layout.recent_text(ids[0...-1],0,Sampling::HISTORY) if sampling.penalties?
         first = last = nil
         decode_times = Hash.new(0.0) if ENV['CITRON_PROFILE'] == 'decode'
         profiled_steps = 0
         loop do
           prefill_seconds = clock-prompt_start if pos == ids.size-1
-          embedding.write_inputs(active,[id])
+          embedding.write_inputs(active,[id],start:pos,media:layout.media)
           position = [pos].pack('L<')
+          rope = layout.rows(pos,1)
           active.each do |g,_,arena|
-            arena[g.position*4,4] = position
+            g.write_rows(arena,position,rope)
           end
           pos += 1
           graphs.last.write_langfix_phase(active.last.last,phase,[id]) if phase && pos >= ids.size
@@ -199,7 +245,7 @@ module Citron
       embedding&.close
     end
 
-    def speculative(model, vocab, ids, limit, draft, sampling, capacity, batch, seed, langfix:, gpu_index:, looped:, width:, confidence:, adaptive:)
+    def speculative(model, vocab, ids, limit, draft, sampling, capacity, batch, seed, layout, langfix:, gpu_index:, looped:, width:, confidence:, adaptive:)
       adaptive = DFlash2::AdaptiveWindow.new if adaptive
       rng,draft_rng = Random.new(seed),Random.new(seed ^ 0x85ebca6b)
       graph = DraftGraph.new(draft,width,target:model)
@@ -212,7 +258,7 @@ module Citron
           times = Hash.new(0.0) if ENV['CITRON_PROFILE_PROMPT']=='full'
           timed_tokens = 0
           injection_seconds = 0.0
-          v.prefill(ids[0...-1]) do |pos,n|
+          v.prefill(ids[0...-1],media:layout.media) do |pos,n|
             if times && n==batch
               v.accumulate_prefill_times(times)
               timed_tokens += n

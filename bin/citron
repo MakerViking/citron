@@ -72,6 +72,17 @@ parser = OptionParser.new do |opts|
   opts.on('--dflash2-width N', Integer, 'Draft block width including anchor: 2, 4 or 8 (default 8)') { |v| generation_options[:dflash2_width] = v }
   opts.on('--[no-]dflash2-adaptive', 'Adaptive verification (default on for greedy, off for sampling)') { |v| generation_options[:dflash2_adaptive] = v }
   opts.on('--raw-prompt', 'Complete stdin verbatim (default off, preformatted chat prompts are preserved)') { generation_options[:raw_prompt] = true }
+
+  opts.separator ''
+  opts.separator 'Diagnostic options'
+  opts.on('--media-embeddings FILE:NX:NY', 'Insert precomputed image embeddings (int32 rows, int32 2048, float32 data) for an NX x NY',
+          'merged grid at the next <__image__> marker in stdin (repeatable, in marker order)') do |v|
+    match = /\A(.+):([0-9]+):([0-9]+)\z/.match(v)
+    raise OptionParser::InvalidArgument, 'expected FILE:NX:NY' unless match
+    nx, ny = match[2].to_i, match[3].to_i
+    raise OptionParser::InvalidArgument, 'NX and NY must be positive' unless nx.positive? && ny.positive?
+    (generation_options[:media_embeddings] ||= []) << [match[1], nx, ny]
+  end
 end
 begin
   parser.parse!

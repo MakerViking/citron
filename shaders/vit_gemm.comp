@@ -1,0 +1,162 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+// Vision encoder GEMM: C[n][j] = sum_k A[n][k] * W[row(j)][k] + bias[row(j)].
+// A holds fp32 activations, W holds BF16 (or fp32) weights, and the products
+// accumulate in fp32. A 128x128 output tile per workgroup, k steps of 16,
+// 8x8 outputs per thread. Rows and outputs need no alignment (bounds checked);
+// k must be a multiple of 16. All operands live in the device workspace
+// (binding 0, element 1); the host arena (element 0) is never read here.
+layout(local_size_x = 256) in;
+
+layout(constant_id = 0) const uint FLAGS = 0u;
+const uint EPILOGUE = FLAGS & 3u;       // 0: + bias, 1: + bias then tanh GELU, 2: C += (acc + bias)
+const bool LN_A = (FLAGS & 4u) != 0u;   // A = LayerNorm(x) from per-row (mean, scale), weight, bias
+const bool F32_W = (FLAGS & 8u) != 0u;  // fp32 weights (patch embedding)
+const bool MIMIC = (FLAGS & 16u) != 0u; // ggml-cpu rounding: BF16 activations, fp16 GELU table
+
+layout(binding = 0, std430) buffer Words { float f[]; } fb[2];
+layout(binding = 0, std430) buffer Vecs { vec4 v[]; } vb[2];
+layout(binding = 0, std430) buffer Bits { uvec4 u[]; } ub[2];
+#define WS 1
+
+layout(push_constant) uniform Params {
+    uint a, w, bias, c;  // word offsets in the workspace (a, w and c 4-word aligned)
+    uint n, m, k;        // rows (tokens), outputs, reduction length
+    uint lda, ldc;       // row strides in words
+    uint span, base;     // output j reads weight row (j / span) * pitch + base + j % span (span 0: row j)
+    uint stats, lnw, lnb;// LayerNorm (mean, scale) per normalized row, then weight and bias
+    uint lnd;            // LayerNorm width; an A row holds k / lnd normalized rows
+    uint pitch;
+} p;
+
+shared vec4 As[16][33];
+shared vec4 Bs[16][33];
+
+uint weight_row(uint j) {
+    return p.span == 0u ? j : (j / p.span) * p.pitch + p.base + j % p.span;
+}
+
+float bf16_round(float x) {
+    uint u = floatBitsToUint(x);
+    return uintBitsToFloat((u + 0x7fffu + ((u >> 16) & 1u)) & 0xffff0000u);
+}
+
+// Round to the nearest fp16 value, ties to even (packHalf2x16 truncates on AMD).
+float half_round(float x) {
+    uint u = floatBitsToUint(x), a = u & 0x7fffffffu;
+    if (a < 0x38800000u) return roundEven(x * 16777216.0) * (1.0 / 16777216.0); // fp16 subnormals: steps of 2^-24
+    a = (a + 0xfffu + ((a >> 13) & 1u)) & 0xffffe000u;
+    return uintBitsToFloat((u & 0x80000000u) | min(a, 0x7f800000u));
+}
+
+float gelu_tanh(float x) {
+    precise float u = 0.7978845608028654 * x * (1.0 + 0.044715 * x * x);
+    precise float y = 0.5 * x * (1.0 + tanh(u));
+    return y;
+}
+
+float gelu(float x) {
+    if (!MIMIC) return gelu_tanh(x);
+    // ggml-cpu reads GELU from an fp16 table indexed by the fp16 input.
+    if (x <= -10.0) return 0.0;
+    if (x >= 10.0) return x;
+    return half_round(gelu_tanh(half_round(x)));
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint m0 = gl_WorkGroupID.x * 128u, n0 = gl_WorkGroupID.y * 128u;
+    // Loader role: one A row and one W row, eight k values of each per step.
+    uint r = tid >> 1, half_k = (tid & 1u) * 8u;
+    uint arow = n0 + r, brow = m0 + r;
+    bool aok = arow < p.n, bok = brow < p.m;
+    uint abase = p.a + arow * p.lda;
+    uint wrow = weight_row(brow);
+    uint groups = LN_A ? p.k / p.lnd : 1u;
+    // Compute role: tokens ty*4+i and 64+ty*4+i, outputs tx*4+i and 64+tx*4+i.
+    uint tx = tid & 15u, ty = tid >> 4;
+
+    float ra[8], rb[8];
+    vec4 acc0[8], acc1[8];
+    [[unroll]] for (uint j = 0u; j < 8u; ++j) { acc0[j] = vec4(0.0); acc1[j] = vec4(0.0); }
+
+    for (uint k0 = 0u; k0 < p.k; k0 += 16u) {
+        uint kc = k0 + half_k;
+        if (aok) {
+            uint i4 = (abase + kc) >> 2;
+            vec4 x0 = vb[WS].v[i4], x1 = vb[WS].v[i4 + 1u];
+            ra[0] = x0.x; ra[1] = x0.y; ra[2] = x0.z; ra[3] = x0.w;
+            ra[4] = x1.x; ra[5] = x1.y; ra[6] = x1.z; ra[7] = x1.w;
+            if (LN_A) {
+                uint g = kc / p.lnd, ch = kc - g * p.lnd;
+                uint srow = arow * groups + g;
+                float mean = fb[WS].f[p.stats + 2u * srow], scale = fb[WS].f[p.stats + 2u * srow + 1u];
+                [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+                    // ggml_norm, then ggml_mul and ggml_add, each rounded.
+                    precise float centered = ra[i] - mean;
+                    precise float normed = centered * scale;
+                    precise float weighted = normed * fb[WS].f[p.lnw + ch + i];
+                    precise float shifted = weighted + fb[WS].f[p.lnb + ch + i];
+                    ra[i] = shifted;
+                }
+            }
+            // ggml-cpu rounds activations to BF16 only for BF16 weights.
+            if (MIMIC && !F32_W) [[unroll]] for (uint i = 0u; i < 8u; ++i) ra[i] = bf16_round(ra[i]);
+        } else {
+            [[unroll]] for (uint i = 0u; i < 8u; ++i) ra[i] = 0.0;
+        }
+        if (bok) {
+            if (F32_W) {
+                uint i4 = (p.w + wrow * p.k + kc) >> 2;
+                vec4 w0 = vb[WS].v[i4], w1 = vb[WS].v[i4 + 1u];
+                rb[0] = w0.x; rb[1] = w0.y; rb[2] = w0.z; rb[3] = w0.w;
+                rb[4] = w1.x; rb[5] = w1.y; rb[6] = w1.z; rb[7] = w1.w;
+            } else {
+                uvec4 q = ub[WS].u[(2u * p.w + wrow * p.k + kc) >> 3];
+                rb[0] = uintBitsToFloat(q.x << 16); rb[1] = uintBitsToFloat(q.x & 0xffff0000u);
+                rb[2] = uintBitsToFloat(q.y << 16); rb[3] = uintBitsToFloat(q.y & 0xffff0000u);
+                rb[4] = uintBitsToFloat(q.z << 16); rb[5] = uintBitsToFloat(q.z & 0xffff0000u);
+                rb[6] = uintBitsToFloat(q.w << 16); rb[7] = uintBitsToFloat(q.w & 0xffff0000u);
+            }
+        } else {
+            [[unroll]] for (uint i = 0u; i < 8u; ++i) rb[i] = 0.0;
+        }
+        barrier();
+        [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+            As[half_k + i][r >> 2][r & 3u] = ra[i];
+            Bs[half_k + i][r >> 2][r & 3u] = rb[i];
+        }
+        barrier();
+        [[unroll]] for (uint kk = 0u; kk < 16u; ++kk) {
+            vec4 a0 = As[kk][ty], a1 = As[kk][ty + 16u];
+            vec4 b0 = Bs[kk][tx], b1 = Bs[kk][tx + 16u];
+            // Explicit fma: RADV does not contract a += b * c on its own.
+            acc0[0] = fma(a0.xxxx, b0, acc0[0]); acc1[0] = fma(a0.xxxx, b1, acc1[0]);
+            acc0[1] = fma(a0.yyyy, b0, acc0[1]); acc1[1] = fma(a0.yyyy, b1, acc1[1]);
+            acc0[2] = fma(a0.zzzz, b0, acc0[2]); acc1[2] = fma(a0.zzzz, b1, acc1[2]);
+            acc0[3] = fma(a0.wwww, b0, acc0[3]); acc1[3] = fma(a0.wwww, b1, acc1[3]);
+            acc0[4] = fma(a1.xxxx, b0, acc0[4]); acc1[4] = fma(a1.xxxx, b1, acc1[4]);
+            acc0[5] = fma(a1.yyyy, b0, acc0[5]); acc1[5] = fma(a1.yyyy, b1, acc1[5]);
+            acc0[6] = fma(a1.zzzz, b0, acc0[6]); acc1[6] = fma(a1.zzzz, b1, acc1[6]);
+            acc0[7] = fma(a1.wwww, b0, acc0[7]); acc1[7] = fma(a1.wwww, b1, acc1[7]);
+        }
+    }
+
+    [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+        uint row = n0 + (j < 4u ? ty * 4u + j : 64u + ty * 4u + j - 4u);
+        if (row >= p.n) continue;
+        [[unroll]] for (uint hb = 0u; hb < 2u; ++hb) {
+            vec4 value = hb == 0u ? acc0[j] : acc1[j];
+            uint col0 = m0 + hb * 64u + tx * 4u;
+            [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+                uint col = col0 + i;
+                if (col >= p.m) continue;
+                float y = value[i] + fb[WS].f[p.bias + weight_row(col)];
+                uint at = p.c + row * p.ldc + col;
+                if (EPILOGUE == 1u) y = gelu(y);
+                if (EPILOGUE == 2u) y = fb[WS].f[at] + y;
+                fb[WS].f[at] = y;
+            }
+        }
+    }
+}

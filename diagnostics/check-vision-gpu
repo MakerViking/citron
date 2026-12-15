@@ -1,0 +1,55 @@
+#!/usr/bin/env ruby
+# Run the GPU vision encoder (Citron::VisionGPU) on prepared pixels and write
+# its embeddings (and optional stage taps) for diagnostics/vision-compare.py.
+# Pixels come from diagnostics/vision-pixels.py. Run under tools/gpu.sh.
+#
+# Usage: check-vision-gpu [--mimic] [--taps a,b,..] [--runs N] [--workspace BYTES] MMPROJ PIXELS OUT_PREFIX
+#   --taps     patch_bias,inp_pos_emb,Qcur_rope-0,attn_out-0,layer_out-0,layer_out-1,layer_out-13,layer_out-26
+#   --workspace defaults to 144243712 (the shared prefill workspace at batch 1024, 16K context)
+# Writes OUT_PREFIX.embd.f32 (int32 tokens, int32 2048, f32 rows) and OUT_PREFIX.<tap>.f32 (raw f32).
+$LOAD_PATH.unshift File.expand_path('../lib', __dir__)
+require 'optparse'
+require 'citron/vision_gpu'
+
+options = {mimic: false, taps: nil, runs: 2, workspace: 144_243_712}
+OptionParser.new do |o|
+  o.on('--mimic') { options[:mimic] = true }
+  o.on('--taps LIST') { |v| options[:taps] = v.split(',') }
+  o.on('--runs N', Integer) { |v| options[:runs] = v }
+  o.on('--workspace BYTES', Integer) { |v| options[:workspace] = v }
+end.parse!
+mmproj, pixels_path, out = ARGV
+abort 'usage: check-vision-gpu [options] MMPROJ PIXELS OUT_PREFIX' unless out
+
+data = File.binread(pixels_path)
+nx, ny = data.unpack('l<2')
+pixels = data.byteslice(8, data.bytesize - 8)
+n = 4 * nx * ny
+tap_bytes = options[:taps] ? (options[:taps].size + 2) * 4 * 1152 * n + 1024**2 : 0
+clock = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
+start = clock.()
+encoder = Citron::VisionGPU.new(mmproj, workspace_bytes: options[:workspace], mimic: options[:mimic], tap_bytes: tap_bytes)
+warn format('init %.3f s (weights in host memory)', clock.() - start)
+plan = Citron::VisionGPU.plan(n, options[:workspace], rope_positions: 2 * [nx, ny].max)
+warn format('grid %dx%d tokens, %d patches, %d heads per attention pass, FFN chunk %d, workspace peak %.1f MiB of %.1f MiB',
+            nx, ny, n, plan.heads, plan.chunk, plan.bytes / 1024.0**2, options[:workspace] / 1024.0**2)
+embd = nil
+options[:runs].times do |i|
+  t0 = clock.()
+  embd = encoder.encode_pixels(pixels, nx, ny, taps: options[:taps])
+  warn format('run %d: %.1f ms (%s)', i, (clock.() - t0) * 1000, i.zero? ? 'cold: records the schedule' : 'warm')
+end
+times = encoder.gpu_times
+unless times.empty?
+  total = times.values.sum
+  times.sort_by { |_, ms| -ms }.each { |label, ms| warn format('  %-12s %9.3f ms %5.1f%%', label, ms, 100 * ms / total) }
+  warn format('  %-12s %9.3f ms', 'total', total)
+end
+File.binwrite("#{out}.embd.f32", [nx * ny, 2048].pack('l<2') + embd)
+if options[:taps]
+  taps = encoder.taps
+  rows = taps.keys.grep(/\AQcur_rope-0\./).sort_by { |k| k.split('.').last.to_i }
+  File.binwrite("#{out}.Qcur_rope-0.f32", rows.map { |k| taps[k] }.join) unless rows.empty?
+  taps.each { |name, bytes| File.binwrite("#{out}.#{name}.f32", bytes) unless name.start_with?('Qcur_rope-0.') }
+end
+encoder.close

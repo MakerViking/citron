@@ -322,3 +322,10 @@ build/qwen4_sparse_dot4.spv: shaders/qwen4_sparse_dot4.comp shaders/qwen4_kv.gls
 
 build/qwen4_sparse_dot4_split.spv: shaders/qwen4_sparse_dot4.comp shaders/qwen4_kv.glsl shaders/private_words.glsl | build
 	glslc --target-env=vulkan1.3 -DSPLIT -O $< -o $@
+
+# Vision encoder (GPU path): GEMM, attention and the element-wise stages.
+VISION_SHADERS = vit_gemm vit_attention vit_ops
+all: $(addprefix build/,$(addsuffix .spv,$(VISION_SHADERS)))
+
+$(addprefix build/,$(addsuffix .spv,$(VISION_SHADERS))): build/%.spv: shaders/%.comp | build
+	glslc --target-env=vulkan1.3 -O $< -o $@

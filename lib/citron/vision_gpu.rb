@@ -165,6 +165,21 @@ module Citron
 
     PATCH_BLOCK_BYTES = 4*(16*16*3*WIDTH + WIDTH + GRID*GRID*WIDTH)
 
+    # Whether the GPU encoder can serve every image up to max_tokens merged
+    # tokens inside a shared prefill workspace of workspace_bytes (nil when
+    # the text graph has none: prefill batch below 1024, or looped mode). It
+    # never allocates VRAM of its own next to a text graph, so it adds 0
+    # bytes to Fit; when this is false, encode on the CPU (Citron::Vision).
+    # A dedicated 64 MiB scratch would not help: the merger weights alone
+    # stream 61 MiB. The longest side of max_tokens is max_tokens.
+    def self.usable?(workspace_bytes, max_tokens: 2116)
+      return false unless workspace_bytes&.positive?
+      plan(4*max_tokens, workspace_bytes, rope_positions: 2*max_tokens)
+      true
+    rescue CapacityError
+      false
+    end
+
     def fits?(nx, ny)
       VisionGPU.plan(4*nx*ny, @workspace_bytes, rope_positions: 2*[nx, ny].max)
       true

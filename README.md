@@ -1,94 +1,120 @@
-**MacOS port is available in the [macOS](https://github.com/kazuho/citron/tree/macOS#readme) branch.**
+# Citron for the RX 6900 XT
 
-# Citron
+This is a port of [kazuho/citron](https://github.com/kazuho/citron) to the **Radeon RX 6900 XT** (RDNA2, gfx1030, 16 GiB).
 
-Citron is a Ruby inference engine designed for long contexts and agentic work on a single Radeon RX 7900 XTX. It targets Qwen4-35B-A3B in the GSQ-RCO-IQ3_XXS quantization and defaults to a **256K-token context** (262,144 tokens shared by the prompt and response).
+Citron is a Ruby + Vulkan inference engine for Qwen4-35B-A3B (GSQ-RCO-IQ3_XXS), built for long contexts and agentic work on one GPU. Upstream targets the RX 7900 XTX and its WMMA matrix cores. RDNA2 has no matrix cores, so this port replaces those kernels with packed-dot (int8 `dot4`) kernels tuned for the 6900 XT. It also fixes the correctness bugs found along the way.
 
-At commit `96819db`, Citron achieved the following throughput (tokens/s) with 65,024-token prompts in its default 256K window.
+The **`rdna2-6900xt`** branch is the default branch.
 
-| Workload | Prefill | Decode | Prefill (DFlash2) | Decode (DFlash2) |
-| --- | ---: | ---: | ---: | ---: |
-| English | 4,556.2 | 180.27 | 4,558.2 | 234.54 |
-| Python | 4,554.2 | 176.85 | 4,542.9 | 303.25 |
+## Results on the RX 6900 XT
 
-[Benchmark details, near-full-window results, comparisons with llama.cpp and Strata, and reproduction commands](benchmark.md)
+These figures come from a 16K-token prompt with greedy decoding and prefill batch 1024.
+
+| Version | Prefill | Decode | Context that fits |
+| --- | ---: | ---: | ---: |
+| First working version | 2,824 tok/s | ~136 tok/s | ~53K |
+| RDNA2 kernels (this branch) | **3,690–3,770 tok/s** | ~135–140 tok/s | ~53K |
+| Display moved to the iGPU | same | same | **213K** |
+| DFlash2 drafter, code | same | **220–265 tok/s** | 172K |
+| DFlash2 drafter, English prose | same | ~140 tok/s (no gain) | 172K |
+
+- **Context:** Citron sizes the context to the free VRAM when it starts. A desktop running on the same card uses about 1.8 GiB, which leaves room for about 53K tokens. With the display on the integrated GPU, the card is free for 213K tokens, or 172K with the drafter loaded.
+- **DFlash2 is lossless:** greedy output with the drafter is byte-identical to greedy output without it.
+- **Earlier setup for comparison:** llama.cpp (Vulkan, UD-Q3_K_XL, 6 MoE layers on the CPU) on the same machine decoded at about 44 tok/s with a 32K context.
+
+[benchmark.md](benchmark.md) holds upstream's RX 7900 XTX benchmarks. It has not been updated for this card.
+
+## What changed from upstream
+
+**Running on RDNA2**
+- Selects any discrete AMD GPU and probes for cooperative-matrix support at startup (`Compute.matrix?`). Without matrix cores, the WMMA kernels are replaced by packed-dot kernels:
+  - `qwen4_routed_dot4` for routed experts;
+  - butterfly reduce-scatter panels for dense prefill;
+  - `qwen4_sparse_dot4` for sparse attention;
+  - an unrolled indexer scorer.
+- `CITRON_MATRIX=0` or `1` forces either path, which is useful for testing.
+- Uses prefill batch 1024 when the GPU has no matrix cores.
+- Fits the default context to the VRAM budget (`VK_EXT_memory_budget`), counting the DFlash2 verifier and drafter when `--draft` is set (`lib/citron/fit.rb`).
+
+**Correctness fixes**
+- **Temporary-memory aliasing race.** Temporaries were packed using per-op lifetimes, but fused row units read one buffer while writing another that shared the same address. On some prefill batch sizes this caused NaNs and nondeterministic output. Packing now accounts for every schedule: decode, prefill, tails and verify. Reported upstream as [kazuho/citron#6](https://github.com/kazuho/citron/issues/6).
+- **Lossless DFlash2.** The DeltaNet and pooled-indexer arithmetic is now `precise`, so decode, verification and prefill agree bit for bit. The verifier prefills at batch 1024, like ordinary generation.
+- **Out-of-vocabulary tokens.** If the GPU returns a token outside the vocabulary, generation now stops with a clear error.
+
+**Diagnostics** (in `diagnostics/`)
+- `check-temporary-aliasing`: static check for every schedule and batch size.
+- `check-verify-rows`: checks DFlash2 verification against sequential decode, layer by layer. Run it after **any** shader change.
+- `check-qwen4-selection`, `check-qwen4-dot4-determinism`, `check-prefill-determinism`, `rdna2-logits`, `compare-logits`: determinism and accuracy checks for the RDNA2 kernels.
 
 ## Build
 
-Install Ruby and its development headers, Rake, CMake, GNU Make, C and C++ compilers with OpenMP, Vulkan headers and loader, `glslc`, SPIR-V Tools, Git LFS, and `unzip`. The chat UI also requires the Ruby `webrick` gem.
+Install the following:
+- Ruby with its development headers, and Rake;
+- CMake, GNU Make, and C and C++ compilers with OpenMP;
+- the Vulkan headers and loader, `glslc` and SPIR-V Tools;
+- Git LFS and `unzip`;
+- the Ruby `webrick` gem, which the chat UI needs.
 
-From the checkout, build Citron with the following commands:
+Then build:
 
 ```sh
 git submodule update --init
 rake
 ```
 
-Download the GSQ-RCO model files from [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) and save with the names below:
+## Models
+
+Download the GSQ-RCO model files from [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) and save them with these names:
 
 | Download | Save as |
 | --- | --- |
 | [IQ3_XXS model (15.5 GB)](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/main/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf) | `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf` |
 | [Shared Q8_0 n-gram table (21.8 GB)](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/main/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf) | `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf` |
 
-Citron also supports [Unsloth's UD-IQ4_XS or UD-Q4_K_M files](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF).
+Pass the path of the first shard as `--model`. Citron finds the second shard in the same directory.
 
-Set `model` to the path of the first shard. Citron finds the second shard in the same directory.
-
-```sh
-model=/path/to/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
-```
-
-### Optional DFlash2 Drafter
-
-For speculative decoding, download gufo-org’s BF16 GGUF conversion of RadixArk’s Qwen4-35B-A3B drafter. [Download the BF16 GGUF](https://huggingface.co/gufo-org/Qwen4-35B-A3B-DFlash2-GGUF/resolve/66d7eb473e4a26ce6331e7cf78a2551b439e341a/Qwen4-35B-A3B-DFlash2-BF16.gguf) · [Original RadixArk checkpoint](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)
-
-From the download directory, use llama.cpp’s `llama-quantize` to convert the drafter to Q8_0 while keeping its selector tables in BF16.
+**Optional DFlash2 drafter.** Download the [BF16 GGUF](https://huggingface.co/gufo-org/Qwen4-35B-A3B-DFlash2-GGUF/resolve/66d7eb473e4a26ce6331e7cf78a2551b439e341a/Qwen4-35B-A3B-DFlash2-BF16.gguf), then convert it to Q8_0 while keeping the selector tables in BF16:
 
 ```sh
-draft_gguf="$PWD/Qwen4-35B-A3B-DFlash2-Q8_0.gguf"
-llama-quantize --tensor-type 'selector_.*=bf16' Qwen4-35B-A3B-DFlash2-BF16.gguf "$draft_gguf" q8_0
+llama-quantize --tensor-type 'selector_.*=bf16' Qwen4-35B-A3B-DFlash2-BF16.gguf Qwen4-35B-A3B-DFlash2-Q8_0.gguf q8_0
 ```
 
-Add `--draft "$draft_gguf"` to either Citron command below to enable DFlash2.
+Then add `--draft /path/to/Qwen4-35B-A3B-DFlash2-Q8_0.gguf` to the Citron command. The drafter helps most on code.
 
-### Optional three-pass adapter
+## Running it
 
-Download Jason Titus’s [three-pass adapter](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B/resolve/1574631bdf25566d969a65292cc41234da4228c8/mlx/default_t3/loop_adapter_mlx.safetensors) and pass its path with `--looped /path/to/loop_adapter_mlx.safetensors`. Add `--draft "$draft_gguf"` to use DFlash2 with the three-pass target.
-
-## Using Citron
-
-Start the OpenAI-compatible endpoint at `http://127.0.0.1:8080/v1`.
+**Server.** This starts an OpenAI-compatible API at `http://127.0.0.1:8080/v1`, with a chat UI at `http://127.0.0.1:8080/`:
 
 ```sh
-bin/citron --listen --model "$model"
+bin/citron --listen --model "$model" --draft "$draft"
 ```
 
-Use that base URL in your client. Get the model ID from `GET /v1/models` and send messages to `POST /v1/chat/completions`. For browser access, open the [bundled chat UI](http://127.0.0.1:8080/).
-
-To listen on another port, use `--listen 9000`. A port alone binds to loopback. Use `--listen HOST:PORT` to choose an address. The API accepts requests without authentication.
-
-Reasoning defaults to `high`. Use `--reasoning off|low|high|xhigh` to change it. Both decoders use the [sampling defaults recommended by Unsloth](https://unsloth.ai/docs/jp/moderu/qwen4), including temperature 1.0 with reasoning on and 0.7 with reasoning off. See `bin/citron --help` for all options.
-
-### Fixing Language Mixtures
-
-Use `--langfix` to reduce unintended language switching in the answer. Citron skips the correction inside `<think>…</think>`. [Qwen4 LangFix](https://github.com/yi-sudo/qwen4-langfix)
-
-### Raising the Reasoning Temperature
-[@raspy135 reported](https://x.com/raspy135/status/2129447779777015836) that a higher temperature during reasoning improved Qwen4’s scores on GPQA Diamond and AIME 2024. Try `--reasoning-temperature 0.9 --temperature 0.6`.
-
-### Command-line Mode
-
-Without `--listen`, Citron reads a prompt from stdin and writes its response to stdout.
+**One-shot from the command line:**
 
 ```sh
 echo 'What is the purpose of HTTP caching?' | bin/citron --model "$model"
 ```
 
-## Frequently Asked Questions
+- **Reasoning effort:** defaults to `high`. Choose one with `--reasoning off|low|high|xhigh`. The API also accepts only these four values; other values such as `medium` are rejected.
+- **Server address:** the server binds to loopback and has no authentication.
+- **All options:** see `bin/citron --help`.
 
-### Any plan to support other models or video cards?
+### Start and stop with one command
 
-No. But you can fork the repository and have an AI agent adjust the code.
+[`contrib/6900xt/`](contrib/6900xt) holds the launcher used on the development machine:
+- a systemd user unit;
+- a fish function: `citron start [stock|alt]`, `citron stop`, `citron status` and `citron log`;
+- a GPU lock wrapper;
+- a benchmark script.
 
-Citron takes a minimalist approach. It is easy for the agents to vibe code support for new models or GLSL shaders optimized for each deployment.
+`citron start` waits until the weights are on the GPU. `citron stop` frees the whole card, for example before gaming. Run `contrib/6900xt/install.sh` to install them. Model paths and the GPU's PCI address are machine-specific, so edit them first.
+
+### OpenCode
+
+[`contrib/6900xt/opencode.json`](contrib/6900xt/opencode.json) is a ready-made OpenCode provider. Merge it into `~/.config/opencode/opencode.json`.
+- **Model key:** must equal the model's GGUF name, `Qwen4 35B A3B GSQ-RCO`, because the server rejects any other model name.
+- **Reasoning levels:** the provider maps OpenCode's variants to `off`, `low`, `high` and `xhigh`. Pick one with `Ctrl+T`.
+
+## Upstream
+
+Citron was written by Kazuho Oku. See [kazuho/citron](https://github.com/kazuho/citron) for the original project and the RX 7900 XTX version, along with the three-pass adapter and `--langfix`, which this port has not changed. The license is in [LICENSE](LICENSE).

@@ -7,7 +7,8 @@ module Citron
     extend self
 
     def run(path, prompt, limit=nil, context_size: nil, gpu_index: nil, draft: nil, langfix: false, looped: nil, sampling: nil,
-            seed: draft ? 42 : 1, prefill_batch: nil, dflash2_confidence: nil, dflash2_width: nil, dflash2_adaptive: nil, **sampling_options)
+            seed: draft ? 42 : 1, prefill_batch: nil, dflash2_confidence: nil, dflash2_width: nil, dflash2_adaptive: nil,
+            images: [], mmproj: nil, **sampling_options)
       text = prompt.respond_to?(:read) ? prompt.read : File.binread(prompt)
       sampling ||= Sampling.for_prompt(text, draft: draft, **sampling_options)
       start = clock
@@ -16,9 +17,16 @@ module Citron
       capacity = context_size || fit_context(model, prefill_batch, draft: draft, looped: looped)
       validate_model(model, capacity)
       vocab = Vocab.open(path)
-      ids = Vocab.tokens(vocab, sampling.format_prompt(text))
+      if images.empty?
+        ids, media = Vocab.tokens(vocab, sampling.format_prompt(text)), {}
+      else
+        require_relative 'images'
+        ids, list = Images.cli_prompt(vocab, text, sampling, images, Images.open_vision(mmproj, model),
+                                      model.metadata.fetch('qwen4exp.embedding_length'))
+        media = {media: list}
+      end
       generate(model, vocab, ids, limit, sampling: sampling, capacity: capacity, draft: draft, langfix: langfix, looped: looped,
-               seed: seed, prefill_batch: prefill_batch, gpu_index: gpu_index, start: start,
+               seed: seed, prefill_batch: prefill_batch, gpu_index: gpu_index, start: start, **media,
                dflash2_width: dflash2_width, dflash2_confidence: dflash2_confidence, dflash2_adaptive: dflash2_adaptive) do |id|
         STDOUT.write(Vocab.piece(vocab,id))
         STDOUT.flush

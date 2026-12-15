@@ -12,6 +12,8 @@ server_options = {}
 draft = nil
 langfix = false
 looped = nil
+mmproj = nil
+images = []
 generation_options = {}
 request_defaults = {}
 parser = OptionParser.new do |opts|
@@ -42,6 +44,7 @@ parser = OptionParser.new do |opts|
   opts.on('--looped FILE', 'Use the three-pass Qwen4 adapter (.safetensors, default off)') { |file| looped = file }
   opts.on('--langfix', 'Apply LangFix v4 to answer tokens (default off)') { langfix = true }
   opts.on('--draft FILE', 'Use a Q8 DFlash2 drafter (default off)') { |file| draft = file }
+  opts.on('--mmproj PATH', 'Vision projector GGUF; enables image input (default off)') { |path| mmproj = path }
   opts.separator ''
   opts.separator 'Generation settings (request defaults with --listen)'
   opts.on('--max-output-tokens N', Integer, 'Output token cap (default remaining context)') { |n| limit = n }
@@ -64,6 +67,10 @@ parser = OptionParser.new do |opts|
     raise OptionParser::InvalidArgument, 'cache-ram must be nonnegative' if v.negative?
     server_options[:cache_ram] = v
   end
+  opts.on('--image-cache MIB', Integer, 'Host RAM for encoded images in MiB (default 256)') do |v|
+    raise OptionParser::InvalidArgument, 'image-cache must be nonnegative' if v.negative?
+    server_options[:image_cache] = v
+  end
 
   opts.separator ''
   opts.separator 'Stdin generation options'
@@ -71,6 +78,9 @@ parser = OptionParser.new do |opts|
   opts.on('--dflash2-confidence P', Float, 'Draft confidence cutoff (default 0.35)') { |v| generation_options[:dflash2_confidence] = v }
   opts.on('--dflash2-width N', Integer, 'Draft block width including anchor: 2, 4 or 8 (default 8)') { |v| generation_options[:dflash2_width] = v }
   opts.on('--[no-]dflash2-adaptive', 'Adaptive verification (default on for greedy, off for sampling)') { |v| generation_options[:dflash2_adaptive] = v }
+  opts.on('--image FILE', 'Attach an image (repeatable, needs --mmproj); one <__media__> per image in the prompt places them, else they precede it') do |file|
+    images << file
+  end
   opts.on('--raw-prompt', 'Complete stdin verbatim (default off, preformatted chat prompts are preserved)') { generation_options[:raw_prompt] = true }
 end
 begin
@@ -85,17 +95,20 @@ abort '--context-size must be positive' if context_size && !context_size.positiv
 
 begin
   if listen
-    abort 'Stdin generation options cannot be used with --listen' unless generation_options.empty?
+    abort 'Stdin generation options cannot be used with --listen' unless generation_options.empty? && images.empty?
     abort 'draft file not found' if draft && !File.file?(draft)
     require_relative '../lib/citron/server'
-    Citron::Server.listen(model, context_size: context_size, gpu_index: gpu_index, draft: draft, looped: looped, langfix: langfix, max_output_tokens: limit, **request_defaults, **server_options) do |server|
+    Citron::Server.listen(model, context_size: context_size, gpu_index: gpu_index, draft: draft, looped: looped, langfix: langfix, max_output_tokens: limit, mmproj: mmproj, **request_defaults, **server_options) do |server|
       %w[INT TERM].each { |signal| trap(signal) { server.shutdown } }
     end
   else
     abort 'Server options require --listen' unless server_options.empty?
+    abort '--image requires --mmproj' if !images.empty? && !mmproj
+    images.each { |file| abort "image file not found: #{file}" unless File.file?(file) }
     require_relative '../lib/citron'
+    image_options = images.empty? ? {} : {images: images, mmproj: mmproj}
     Citron::Generation.run(model, $stdin.binmode, limit, context_size: context_size, gpu_index: gpu_index,
-                           draft: draft, looped: looped, langfix: langfix, **request_defaults, **generation_options)
+                           draft: draft, looped: looped, langfix: langfix, **image_options, **request_defaults, **generation_options)
   end
 rescue Interrupt
   exit 130

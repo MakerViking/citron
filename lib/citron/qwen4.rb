@@ -212,6 +212,8 @@ module Citron
     # Selection for decode and target verification (qwen4_select.comp).
     SELECT_ROWS = 8
     SELECT_SCORE_GROUPS = 256
+    # STAGE 2 of qwen4_select.comp keeps per-tile counters for this many tiles.
+    SELECT_MAX_TILES = 1024
     def select_scratch_words(blocks) = 264 + 3*((blocks+255)/256) + 2*2048
 
     # Four dispatches selecting attention pools for `rows` rows, matching
@@ -834,6 +836,7 @@ module Citron
       bins = reserve(tiles*256)
       record(0, tiles, 35, scores, bins, @position, budget/pool)
       tiles256 = (blocks+255)/256
+      raise ArgumentError, "context size must be at most #{SELECT_MAX_TILES*256*pool}" if tiles256 > SELECT_MAX_TILES
       ranked = reserve(1+2*tiles256)
       record(0, 1, 31, scores, selected, last, @position, budget/pool, bins, ranked)
       [39,40].each { |op| record(0,tiles256,op,scores,selected,ranked,@position,budget/pool) }

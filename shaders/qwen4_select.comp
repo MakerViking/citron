@@ -125,8 +125,11 @@ void main() {
 #endif
 
 #if STAGE==2
+// Per-tile counters for up to 1024 tiles of 256 pools, that is a cache of
+// 1,048,576 positions (qwen4.rb refuses larger caches).
+const uint MAX_TILES=1024;
 shared uint histogram[64],values[CAND_MAX],indices[CAND_MAX];
-shared uint threshold,greater[256],equal[256],total_greater;
+shared uint threshold,greater[MAX_TILES],equal[MAX_TILES],pass_total;
 void main() {
     uint row=gl_WorkGroupID.y, len=w[p.position+row]+1, n=len/4;
     uint selected=p.selected+row*(p.keep+1);
@@ -197,16 +200,26 @@ void main() {
     }
     barrier();
     uint tiles=(n+255)/256;
-    // One lane per tile (at most 256 tiles).
-    uint g=lane<tiles ? w[tile_above(row)+lane]+greater[lane] : 0;
-    uint e=lane<tiles ? equal[lane] : 0;
-    uint gp=prefix_count(g);
-    if(lane==255) total_greater=gp+g;
-    uint ep=prefix_count(e);
-    barrier();
-    if(lane<tiles) {
-        w[tile_greater(row)+lane]=gp;
-        w[tile_equal(row)+lane]=total_greater+ep;
+    // Output offsets per tile: scores above the cutoff in source order, then
+    // ties after all of them. One lane per tile, 256 tiles per pass.
+    uint offset=0;
+    for(uint first=0;first<tiles;first+=256) {
+        uint tile=first+lane;
+        uint g=tile<tiles ? w[tile_above(row)+tile]+greater[tile] : 0;
+        uint gp=prefix_count(g);
+        if(tile<tiles) w[tile_greater(row)+tile]=offset+gp;
+        if(lane==255) pass_total=gp+g;
+        barrier();
+        offset+=pass_total;
+    }
+    for(uint first=0;first<tiles;first+=256) {
+        uint tile=first+lane;
+        uint e=tile<tiles ? equal[tile] : 0;
+        uint ep=prefix_count(e);
+        if(tile<tiles) w[tile_equal(row)+tile]=offset+ep;
+        if(lane==255) pass_total=ep+e;
+        barrier();
+        offset+=pass_total;
     }
     if(lane==0) {
         w[row_base(row)+THRESHOLD]=cut;

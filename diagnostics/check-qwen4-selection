@@ -51,6 +51,69 @@ vk.open((prompt_last+1)*4, File.expand_path('../build/decode_qwen4.spv', __dir__
   puts 'pooled top-k ordering and tail matched at eight context lengths on four score distributions'
 end
 
+# Decode and verification select pools with qwen4_select.comp instead. Check it
+# against the generic ops and the CPU order past 65,536 pools (256 tiles of 256
+# pools), which only contexts above the default 262,144 tokens reach.
+pools = 100_003
+tiles = (pools+511)/512
+tiles256 = (pools+255)/256
+query = 0
+keys = query+512
+position = keys+pools*64
+op_scores = position+1
+bins = op_scores+pools
+ranked = bins+tiles*256
+op_sel = ranked+1+2*tiles256
+op_last = op_sel+keep+1
+select_scores = op_last+1
+scratch = select_scores+pools
+scratch_words = 264+3*tiles256+2*2048
+select_sel = scratch+scratch_words
+select_last = select_sel+keep+1
+vk.open((select_last+1)*4, File.expand_path('../build/decode_qwen4.spv', __dir__)) do |ctx,arena|
+  4.times do |stage|
+    code = File.binread(File.expand_path("../build/qwen4_select#{stage}.spv", __dir__))
+    vk.check(vk.add_kernel(ctx,code,code.bytesize))
+  end
+  vk.record(ctx,0,[30,query,keys,op_scores,position,keep].pack('L*').ljust(64,"\0"),[(pools+3)/4,512].min)
+  vk.record(ctx,0,[35,op_scores,bins,position,keep].pack('L*').ljust(64,"\0"),tiles)
+  vk.record(ctx,0,[31,op_scores,op_sel,op_last,position,keep,bins,ranked].pack('L*').ljust(64,"\0"),1)
+  [39,40].each { |op| vk.record(ctx,0,[op,op_scores,op_sel,ranked,position,keep].pack('L*').ljust(64,"\0"),tiles256) }
+  params = [query,keys,select_scores,pools,position,keep,scratch,select_sel,select_last,tiles256].pack('L*').ljust(64,"\0")
+  [[0,256],[1,tiles256],[2,1],[3,tiles256]].each { |stage,groups| vk.record(ctx,1+stage,params,groups) }
+  vk.check(vk.finish(ctx))
+  arena[scratch*4,scratch_words*4] = "\0"*(scratch_words*4)
+  arena[query*4,512*4] = Array.new(512) { rng.rand-0.5 }.pack('e*')
+  # Random FP16 keys without infinities or NaNs, then all-zero keys (every
+  # score tied at zero, so no bin is compact).
+  [Array.new(pools*64) { rng.rand(2**32)&0xbbffbbff }.pack('L*'), "\0"*(pools*64*4)].each do |data|
+    arena[keys*4,data.bytesize] = data
+    [1,2053,262141,262144,262145,262148,262149,300001,4*pools+3].each do |length|
+      arena[position*4,4] = [length-1].pack('L')
+      vk.check(vk.run(ctx))
+      full,tail = length.divmod(4)
+      count = [full,keep].min
+      # The two paths compute pool scores in different kernels, whose rounding
+      # may differ (as under RADV), so each selection is checked against the
+      # CPU order of its own scores.
+      order = lambda do |at|
+        score = arena[at*4,full*4].unpack('e*')
+        expected = (0...full).to_a
+        if full>keep
+          top = expected.sort_by { |i| [-score[i],i] }.first(keep)
+          above,tied = top.partition { |i| score[i]>score[top.last] }
+          expected = above.sort + tied.sort
+        end
+        expected+[full]
+      end
+      abort "wrong generic pools at #{length}" unless arena[op_sel*4,(count+1)*4].unpack('L*') == order.(op_scores)
+      abort "wrong selected pools at #{length}" unless arena[select_sel*4,(count+1)*4].unpack('L*') == order.(select_scores)
+      abort "wrong selected length at #{length}" unless arena[select_last*4,4].unpack1('L') == count*4+tail-1
+    end
+  end
+  puts 'decode pool selection matched the CPU order up to 100,003 pools on two key distributions'
+end
+
 # Ties at the router cutoff prefer the lowest expert ID.
 router = Array.new(256) { rng.rand(5).to_f }
 vk.open(272*4, File.expand_path('../build/decode_qwen4.spv', __dir__)) do |ctx,arena|

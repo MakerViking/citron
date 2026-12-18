@@ -56,7 +56,7 @@ Same benchmark as upstream's 64K table in [benchmark.md](benchmark.md#q4-and-iq3
 - Each token reads sixteen rows of the PLE table, which stays memory-mapped in the 10.7 GB second shard (page cache only, never locked). Most of the shard is usually not cached, so these reads went to the SSD while the GPU waited: about 0.2 ms per decode token, and 0.1 to 0.7 s per 1024-token prefill batch.
 - `run_chain` and `run_target` can now queue the groups before the PLE layer, run host work, then queue the rest. Decode, DFlash2 verification and prefill gather the PLE rows while layer 0 (and the verifier's state restore) runs. The PLE layer starts its own group in the verifier too.
 - During each prefill batch, the rows of the next batch are requested with `MADV_WILLNEED`. The first batch's rows are requested while the weights load.
-- Output is byte-identical. With a cold page cache at 4K context, prefill is about 45% faster and decode about 2% faster. With a warm cache, both are about 1% faster.
+- Output is byte-identical. With a cold page cache at 4K context, prefill is about 30% faster (median; it varies with the prompt) and decode about 2% faster. With a warm cache, both are about 1% faster.
 
 **Image input**
 - `--mmproj` loads Qwen4's vision projector. The server accepts OpenAI `image_url` parts as `data:` URIs (PNG, JPEG, GIF, BMP, WebP), and the CLI takes `--image FILE`.

@@ -453,9 +453,16 @@ module Citron
     # PLE layer do; the next batch's rows are requested during the wait.
     def run(mode,head,checkpoint:false,ple:nil,ahead:nil)
       count = head ? @active.size : @active.size-1
-      work = proc { |stage| stage.zero? ? ple&.call : (@embedding.prefetch(ahead) if ahead) } if ple || ahead
-      Compute.check(Compute.run_target(@chain,@active.size,head ? 1 : 0,mode,@deferred_restore || -1,checkpoint ? 1 : 0,
-                                       ple ? @ple_split : count,&work))
+      # Once the block runs, the restore is already queued; an exception
+      # raised from it must not leave the restore pending for the next run.
+      queued = false
+      work = proc { |stage| queued = true; stage.zero? ? ple&.call : (@embedding.prefetch(ahead) if ahead) } if ple || ahead
+      begin
+        Compute.check(Compute.run_target(@chain,@active.size,head ? 1 : 0,mode,@deferred_restore || -1,checkpoint ? 1 : 0,
+                                         ple ? @ple_split : count,&work))
+      ensure
+        @deferred_restore = nil if queued
+      end
       @deferred_restore = nil
     end
 

@@ -533,7 +533,7 @@ module Citron
     # the last run without a barrier. The block yields [kernel, words].
     def mark_independent_projections(ops)
       return if ENV['CITRON_JOIN_ALL'] == '1'
-      shaders = %w[tile_prompt qwen4_verify2 qwen4_verify4 qwen4_verify_partial]
+      shaders = ['tile_prompt',*(2..7).map { |n| "qwen4_verify#{n}" }]
       projection = lambda do |kernel|
         name = @prompt_kernels.key(kernel)&.first
         name ? shaders.include?(name) : @variants.key(kernel) && @variants.key(kernel).first & 256 == 0
@@ -653,14 +653,7 @@ module Citron
       unless groups.is_a?(Array)
         return if (@batch%128).zero? && @prefill_mix.key?(args[2])
         first, second = @variants.key(kernel)
-        if @saving_prefix && [3,5,6,7].include?(@batch)
-          tile = prompt_kernel('qwen4_verify_partial',[first,second])
-          params = args.dup
-          params[14] = @batch
-          @prompt_dispatches << [tile,params.pack('L16'),groups,1]
-          return
-        end
-        if [2,4].include?(@batch)
+        if [2,4].include?(@batch) || (@saving_prefix && [3,5,6,7].include?(@batch))
           tile = prompt_kernel("qwen4_verify#{@batch}",[first,second])
           @prompt_dispatches << [tile,args.pack('L16'),groups,1]
           return

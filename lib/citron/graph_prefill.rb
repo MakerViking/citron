@@ -20,7 +20,7 @@ module Citron
                 else
                   shader || 'projection'
                 end
-        if ENV['CITRON_PROFILE_WEIGHTS']=='1' && %w[tile_prompt qwen4_verify2 qwen4_verify4 qwen4_verify_partial projection].include?(label)
+        if ENV['CITRON_PROFILE_WEIGHTS']=='1' && (%w[tile_prompt projection].include?(label) || label.match?(/\Aqwen4_verify[2-7]\z/))
           @weight_labels ||= @weights.values.to_h { |offset,t,_| [offset,"#{t.name.sub(/\Ablk\.\d+\./,'').delete_suffix('.weight')} #{t.type} #{t.dims.first(2).join('x')}"] }
           names = params.unpack('L16')[4,2].reject(&:zero?).map { |offset| @weight_labels.fetch(offset,'?') }
           label = "#{label} #{names.join('+')}"

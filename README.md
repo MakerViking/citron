@@ -17,6 +17,7 @@ These figures come from a 16K-token prompt with greedy decoding and prefill batc
 | Display moved to the iGPU | same | same | **213K** |
 | DFlash2 drafter, code | same | **220–265 tok/s** | 172K |
 | DFlash2 drafter, English prose | same | ~140 tok/s (no gain) | 172K |
+| Kernel round, Dec 18 (64K prompt, see below) | **3,540 tok/s** | 136–138 tok/s; DFlash2 **173** English, **254** Python | 172K |
 
 - **Context:** Citron sizes the context to the free VRAM when it starts. A desktop running on the same card uses about 1.8 GiB, which leaves room for about 53K tokens. With the display on the integrated GPU, the card is free for 213K tokens, or 172K with the drafter loaded.
 - **DFlash2 is lossless:** greedy output with the drafter is byte-identical to greedy output without it.
@@ -25,14 +26,16 @@ These figures come from a 16K-token prompt with greedy decoding and prefill batc
 
 ### Compared with upstream on the RX 7900 XTX
 
-Same benchmark as upstream's 64K table in [benchmark.md](benchmark.md#q4-and-iq3-against-llamacpp-and-strata-at-64k): Strata's frozen 65,024-token trial-zero prompts, a 65,536-token context, IQ3_XXS GSQ-RCO, greedy, 256 output tokens, `bin/citron-bench ordinary|dflash`. Each cell is **prompt eval / decode** in tokens/s, one run each.
+Same benchmark as upstream's 64K table in [benchmark.md](benchmark.md#q4-and-iq3-against-llamacpp-and-strata-at-64k): Strata's frozen 65,024-token trial-zero prompts, a 65,536-token context, IQ3_XXS GSQ-RCO, greedy, 256 output tokens, `bin/citron-bench ordinary|dflash`. Each cell is **prompt eval / decode** in tokens/s, one run each. The 6900 XT runs were taken while other processes used under 3.5 CPU cores.
 
-| Prompt | DFlash2 | RX 6900 XT (this port) | RX 7900 XTX (upstream `e5cbe3f`) | 6900 XT as % of 7900 XTX |
-| --- | --- | ---: | ---: | ---: |
-| English | Off | 3,284 / 135.4 | 4,537 / 161.85 | 72% / 84% |
-| English | On | 3,438 / 149.7 | 4,080 / 202.11 | 84% / 74% |
-| Python | Off | 3,418 / 135.9 | 4,512 / 159.71 | 76% / 85% |
-| Python | On | 3,447 / 222.7 | 4,065 / 281.28 | 85% / 79% |
+| Prompt | DFlash2 | RX 6900 XT, `8eb66b0` | RX 6900 XT, after the kernel round | RX 7900 XTX (upstream `e5cbe3f`) | 6900 XT now as % of 7900 XTX |
+| --- | --- | ---: | ---: | ---: | ---: |
+| English | Off | 3,284 / 135.4 | 3,543 / 136.1 | 4,537 / 161.85 | 78% / 84% |
+| English | On | 3,438 / 149.7 | 3,537 / **173.0** | 4,080 / 202.11 | 87% / 86% |
+| Python | Off | 3,418 / 135.9 | 3,541 / 138.3 | 4,512 / 159.71 | 78% / 87% |
+| Python | On | 3,447 / 222.7 | 3,545 / **253.6** | 4,065 / 281.28 | 87% / 90% |
+
+The kernel round (below) left every output byte-identical: all four runs reproduce the `8eb66b0` text exactly.
 
 - **Hardware gap:** the 6900 XT has about half the memory bandwidth of the 7900 XTX (512 vs 960 GB/s) and no matrix cores, so prefill uses packed int8 dot products instead of WMMA.
 - **DFlash2 prefill:** on the 6900 XT, DFlash2 prefills at the same batch of 1024 as ordinary generation, so it loses no prefill speed. Upstream's `e5cbe3f` verifier prefilled at a narrower width. Upstream's later `96819db` closes that gap on the 7900 XTX: 4,556 / 180.27 ordinary and 4,558 / 234.54 with DFlash2 on English, in a 256K window that does not fit on a 16 GiB card.
@@ -51,6 +54,14 @@ Same benchmark as upstream's 64K table in [benchmark.md](benchmark.md#q4-and-iq3
 - `CITRON_MATRIX=0` or `1` forces either path, which is useful for testing.
 - Uses prefill batch 1024 when the GPU has no matrix cores.
 - Fits the default context to the VRAM budget (`VK_EXT_memory_budget`), counting the DFlash2 verifier and drafter when `--draft` is set (`lib/citron/fit.rb`).
+
+**Kernel round (December 18)**
+
+Every change below keeps the output byte-identical: the same greedy text with and without the drafter, `check-verify-rows` at all widths, and identical image output. Gains are from interleaved A/B runs on this card.
+- **DFlash2 forecast:** a dedicated drafter attention kernel (`dflash2_attention.comp`) shares each K/V tile across the heads, the Q8 prepares are fused into the ops that produce them, and attention tiles are ordered by row. Drafting drops from 3.55 to 2.21 ms per round: about +10% decode with the drafter.
+- **Exact-width verify tiles:** widths 3, 5, 6 and 7 get their own `qwen4_verify*` kernels instead of the 8-wide kernel with a runtime cut-off. The adaptive window's cost table is re-measured on the 6900 XT (`RDNA2_RELATIVE_COST` in `dflash2.rb`). Together about +2–2.6% with the drafter.
+- **Prefill kernels:** `qwen4_delta_wave` loads 8 positions per group instead of 4, `qwen4_routed_dot4` uses 2 waves and 8 down rows, and the 8192×260 hyper-connection down projections use a new 5-rows-per-cluster kernel (`qwen4_projection_rows_prompt.comp`). About +3% prefill at batch 1024.
+- Tried and dropped: fusing the decode stream norm into the hyper-connection projection (bit-exact but slower end to end) and processing several verify rows per `qwen4_mix_q8` workgroup (latency-bound, no gain).
 
 **PLE rows off the critical path**
 - Each token reads sixteen rows of the PLE table, which stays memory-mapped in the 10.7 GB second shard (page cache only, never locked). Most of the shard is usually not cached, so these reads went to the SSD while the GPU waited: about 0.2 ms per decode token, and 0.1 to 0.7 s per 1024-token prefill batch.

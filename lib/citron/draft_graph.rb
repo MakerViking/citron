@@ -264,13 +264,15 @@ module Citron
       end
     end
 
-    def dispatch(pipe,grid,*args)
+    # join: false lets the next dispatch run concurrently; its barrier covers both.
+    def dispatch(pipe,grid,*args,join:true)
       @profile_labels << @stage if @profile_labels
       x,y,z=grid
-      Compute.record_grid(@ctx,pipe,args.pack('L*').ljust(64,"\0"),x,y||1,z||1)
+      params=args.pack('L*').ljust(64,"\0")
+      join ? Compute.record_grid(@ctx,pipe,params,x,y||1,z||1) : Compute.record_grid_unjoined(@ctx,pipe,params,x,y||1,z||1)
     end
 
-    def matrix(name,input,out,batch,gate:nil,prepared:false)
+    def matrix(name,input,out,batch,gate:nil,prepared:false,join:true)
       head = name=='output.weight'
       t=head ? @head : @model.tensors.fetch(name)
       cols,rows=t.dims
@@ -284,19 +286,24 @@ module Citron
       shader="dflash2_head#{tile}" if head && @shared_head
       weights = head && @shared_head ? @buffers.last.last : @weights.fetch(name)
       pipe=kernel(shader,[format,second_format])
-      dispatch(pipe,[rows/4,batch/tile],input,@qx,out,cols,weights,gate ? @weights.fetch(gate) : 0,0,0,0,rows)
+      dispatch(pipe,[rows/4,batch/tile],input,@qx,out,cols,weights,gate ? @weights.fetch(gate) : 0,0,0,0,rows,join:join)
     end
 
+    # The norm also prepares its output (@qx) for the next projection.
     def norm(x,out,weight,batch)
-      dispatch(0,[1,batch],0,x,out,2048,@weights.fetch(weight),1)
+      dispatch(0,[1,batch],0,x,out,2048,@weights.fetch(weight),1,0,0,0,0,@qx)
     end
 
+    # A block records the query projection, which reads the same prepared
+    # rows, so it runs alongside the key and value projections.
     def kv(layer,batch,input,mode)
       block="blk.#{layer}."
-      matrix(block+'attn_k.weight',input,@k,batch,prepared:true)
-      matrix(block+'attn_v.weight',input,@v,batch,prepared:true)
+      matrix(block+'attn_k.weight',input,@k,batch,prepared:true,join:false)
+      matrix(block+'attn_v.weight',input,@v,batch,prepared:true,join:!block_given?)
+      yield if block_given?
       keys,values=@kv[layer]
-      dispatch(0,[2,batch],0,@k,keys,128,@weights.fetch(block+'attn_k_norm.weight'),2,mode==1 ? @inject_params : @params,mode,values,@v)
+      dispatch(0,[2,batch],0,@k,keys,128,@weights.fetch(block+'attn_k_norm.weight'),2,mode==1 ? @inject_params : @params,mode,values,@v,
+               join:!block_given?)
     end
 
     def record_injection(n)
@@ -308,12 +315,11 @@ module Citron
       end
       matrix('fc.weight',@features,@hidden,n)
       norm(@hidden,@norm,'enc.output_norm.weight',n)
-      dispatch(kernel('prepare'),[2048*n/32],@norm,0,0,0,0,@qx,0,0,0)
       5.times { |i| kv(i,n,@norm,1) }
     end
 
-    def convolution(prefix,x,out,side,residual=0)
-      dispatch(0,[16,@width],1,x,out,@dynamic,@weights.fetch(prefix+'_conv_base'),side,residual)
+    def convolution(prefix,x,out,side,residual=0,prepare:false)
+      dispatch(0,[16,@width],1,x,out,@dynamic,@weights.fetch(prefix+'_conv_base'),side,residual,0,0,0,prepare ? @qx : 0)
     end
 
     def record_forecast
@@ -325,29 +331,27 @@ module Citron
         @stage="layer #{i}"
         b="blk.#{i}."
         norm(residual,@norm,b+'attn_norm.weight',n)
-        matrix(b+'attn_conv_proj.weight',@norm,@dynamic,n)
-        convolution(b+'attn',@norm,@convolved,0)
-        dispatch(kernel('prepare'),[2048*n/32],@convolved,0,0,0,0,@qx,0,0,0)
-        kv(i,n,@convolved,2)
-        matrix(b+'attn_q.weight',@convolved,@proj,n,prepared:true)
+        matrix(b+'attn_conv_proj.weight',@norm,@dynamic,n,prepared:true)
+        convolution(b+'attn',@norm,@convolved,0,prepare:true)
+        kv(i,n,@convolved,2) { matrix(b+'attn_q.weight',@convolved,@proj,n,prepared:true) }
         dispatch(0,[16,n],0,@proj,@q,128,@weights.fetch(b+'attn_q_norm.weight'),16,@params,0)
-        dispatch(0,[64,n,16],2,@q,@tiles,*@kv[i],@params)
-        dispatch(0,[16,n],3,@tiles,@convolved)
-        matrix(b+'attn_output.weight',@convolved,@proj,n)
+        dispatch(kernel('dflash2_attention'),[64,n,2],@q,@tiles,*@kv[i],@params)
+        dispatch(0,[16,n],3,@tiles,@convolved,0,0,0,0,0,0,0,@qx)
+        matrix(b+'attn_output.weight',@convolved,@proj,n,prepared:true)
         convolution(b+'attn',@proj,@hidden,1,residual)
         norm(@hidden,@norm,b+'ffn_norm.weight',n)
-        matrix(b+'ffn_conv_proj.weight',@norm,@dynamic,n)
-        convolution(b+'ffn',@norm,@convolved,0)
-        matrix(b+'ffn_gate.weight',@convolved,@ff,n,gate:b+'ffn_up.weight')
+        matrix(b+'ffn_conv_proj.weight',@norm,@dynamic,n,prepared:true)
+        convolution(b+'ffn',@norm,@convolved,0,prepare:true)
+        matrix(b+'ffn_gate.weight',@convolved,@ff,n,gate:b+'ffn_up.weight',prepared:true)
         matrix(b+'ffn_down.weight',@ff,@proj,n)
         convolution(b+'ffn',@proj,@hidden,1,@hidden)
         residual=@hidden
       end
       @stage='output norm and selector gate'
       norm(residual,@norm,'output_norm.weight',n)
-      matrix('selector_hidden.weight',@norm,@gate,n)
+      matrix('selector_hidden.weight',@norm,@gate,n,prepared:true)
       @stage='vocabulary projection'
-      matrix('output.weight',@norm,@logits,n)
+      matrix('output.weight',@norm,@logits,n,prepared:true)
       @stage='candidate selection'
       input=@logits+@vocab # The anchor has no proposal distribution.
       count=@vocab

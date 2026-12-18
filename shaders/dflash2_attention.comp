@@ -1,0 +1,84 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x=128) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(binding=0,std430) readonly buffer Quads { uvec4 w4[]; };
+layout(push_constant) uniform Params { uint x,outv,keys,values,params; } p;
+// One workgroup scores a 32-key tile for the eight query heads that share a
+// K/V head, so the tile crosses the bus once instead of eight times. Every
+// score, softmax sum and weighted value repeats the arithmetic of the
+// one-head-per-workgroup kernel in the same order, lane for lane.
+const uint KEY_STRIDE=65, QUERY_STRIDE=132; // padding avoids LDS bank conflicts
+shared uint tile_keys[32*KEY_STRIDE], tile_values[32*64];
+shared float queries[8*QUERY_STRIDE], scores[8*32];
+
+// The 64-lane subgroupAdd of the reference kernel adds neighbors pairwise:
+// lanes (0,1), then pairs of pairs, up to the two 32-lane halves.
+// Each lane's dot() rounded as fma(x.x,y.x,x.y*y.y), so spell that out.
+float lane_dot(uint i,uint head,uint j) {
+    vec2 k=unpackHalf2x16(tile_keys[i*KEY_STRIDE+j]);
+    precise float v=fma(k.x,queries[head*QUERY_STRIDE+j],k.y*queries[head*QUERY_STRIDE+j+64]);
+    return v;
+}
+
+float score(uint i,uint head) {
+    precise float level[32];
+    [[unroll]] for(uint j=0;j<32;j++) level[j]=lane_dot(i,head,2*j)+lane_dot(i,head,2*j+1);
+    [[unroll]] for(uint n=16;n>=1;n/=2)
+        [[unroll]] for(uint j=0;j<n;j++) level[j]=level[2*j]+level[2*j+1];
+    return level[0]*inversesqrt(128.0);
+}
+
+void main() {
+    uint lane=gl_LocalInvocationIndex, group=gl_WorkGroupID.x, row=gl_WorkGroupID.y, kv=gl_WorkGroupID.z;
+    uint pos=w[p.params], end=pos+row+1;
+    uint start=max(w[p.params+2],end-min(end,2048u));
+    uint first=start+group*32;
+    uint outp=p.outv+((row*16+kv*8)*64+group)*130;
+    if(first>=end) {
+        if(lane<8) { w[outp+lane*64*130]=floatBitsToUint(-1e30); w[outp+lane*64*130+1]=0; }
+        return;
+    }
+    uint count=min(32u,end-first);
+    // Issue every load before the first LDS store, since the ring is not in cache.
+    uvec4 keys[4],values[4];
+    [[unroll]] for(uint u=0;u<4;u++) {
+        uint k=4*lane+512*u, t=first+k/64;
+        uint slot=t<pos ? t%2048 : 2048+t-pos, at=(slot*2+kv)*64+k%64;
+        keys[u]=t<end ? w4[(p.keys+at)/4] : uvec4(0);
+        values[u]=t<end ? w4[(p.values+at)/4] : uvec4(0);
+    }
+    float query[8];
+    [[unroll]] for(uint u=0;u<8;u++) query[u]=uintBitsToFloat(w[p.x+(row*16+kv*8)*128+lane+128*u]);
+    [[unroll]] for(uint u=0;u<4;u++) {
+        uint k=4*lane+512*u;
+        [[unroll]] for(uint c=0;c<4;c++) tile_keys[(k/64)*KEY_STRIDE+k%64+c]=keys[u][c];
+        [[unroll]] for(uint c=0;c<4;c++) tile_values[k+c]=values[u][c];
+    }
+    [[unroll]] for(uint u=0;u<8;u++) queries[u*QUERY_STRIDE+lane]=query[u];
+    barrier();
+    [[unroll]] for(uint half_=0;half_<2;half_++) {
+        uint i=lane%32, head=lane/32+4*half_;
+        scores[head*32+i]=i<count ? score(i,head) : -1e30;
+    }
+    barrier();
+    if(lane<8) {
+        float s[32];
+        [[unroll]] for(uint i=0;i<32;i++) s[i]=scores[lane*32+i];
+        float peak=s[0],sum=0;
+        [[unroll]] for(uint i=1;i<32;i++) peak=max(peak,s[i]);
+        [[unroll]] for(uint i=0;i<32;i++) { s[i]=exp(s[i]-peak); sum+=s[i]; }
+        [[unroll]] for(uint i=0;i<32;i++) scores[lane*32+i]=s[i];
+        w[outp+lane*64*130]=floatBitsToUint(peak);
+        w[outp+lane*64*130+1]=floatBitsToUint(sum);
+    }
+    barrier();
+    precise float weighted[8];
+    [[unroll]] for(uint h=0;h<8;h++) weighted[h]=0;
+    for(uint i=0;i<count;i++) {
+        float v=unpackHalf2x16(tile_values[i*64+lane%64])[lane/64];
+        [[unroll]] for(uint h=0;h<8;h++) weighted[h]=fma(scores[h*32+i],v,weighted[h]);
+    }
+    [[unroll]] for(uint h=0;h<8;h++) w[outp+h*64*130+2+lane]=floatBitsToUint(weighted[h]);
+}

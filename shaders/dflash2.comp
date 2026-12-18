@@ -1,5 +1,8 @@
 #version 460
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
 layout(local_size_x=128) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(binding=1,std430) readonly buffer SelectorTables { uint table[]; };
@@ -10,7 +13,7 @@ layout(push_constant) uniform Params {
 float readf(uint i) { return uintBitsToFloat(w[i]); }
 void put(uint i,float v) { w[i]=floatBitsToUint(v); }
 uint lane=gl_LocalInvocationIndex, group=gl_WorkGroupID.x, row=gl_WorkGroupID.y;
-shared float partial[128], scores[64];
+shared float partial[128], scores[64], sums[64];
 float reduce_sum(float x) {
     float v=subgroupAdd(x);
     if(subgroupElect()) partial[gl_SubgroupID]=v;
@@ -19,12 +22,35 @@ float reduce_sum(float x) {
     for(uint i=0;i<gl_NumSubgroups;i++) total+=partial[i];
     return total;
 }
+// The consumer's prepare pass, fused: 32 adjacent lanes quantize one block
+// of 32 values exactly as prepare.comp does. h = destination (0 = none).
+void quantize(uint block,float val) {
+    float scale=subgroupClusteredMax(abs(val),32)/127.0;
+    int code=scale==0 ? 0 : int(roundEven(val/scale));
+    int total=subgroupClusteredAdd(code,32);
+    uint dst=p.h+10*block, l=lane%32;
+    if(l==0) { w[dst]=floatBitsToUint(scale); w[dst+9]=uint(total); }
+    uint bits=uint(code)&255;
+    uint packed=bits|(subgroupShuffleXor(bits,1)<<8)|(subgroupShuffleXor(bits,2)<<16)|(subgroupShuffleXor(bits,3)<<24);
+    if(l%4==0) w[dst+1+l/4]=packed;
+}
 void norm() {
     // a = channels per head, b = weight, c = heads, d = position,
     // e = write rotated keys to a ring (1) or temporary rows (2).
     uint n=p.a, start=(row*p.c+group)*n;
     float ss=0;
-    for(uint i=lane;i<n;i+=128) {float x=readf(p.x+start+i); ss+=x*x;}
+    if(n==2048u) {
+        // A fixed trip count lets the compiler issue all sixteen loads at once.
+        // Start from e (zero here): with a literal zero the compiler turns the
+        // first fma into a product and then sums the first two squares in the
+        // other order, which differs from the loop below in the last bit.
+        float x[16];
+        [[unroll]] for(uint u=0;u<16;u++) x[u]=readf(p.x+start+lane+128*u);
+        ss=uintBitsToFloat(p.e);
+        [[unroll]] for(uint u=0;u<16;u++) ss=fma(x[u],x[u],ss);
+    } else {
+        for(uint i=lane;i<n;i+=128) {float x=readf(p.x+start+i); ss+=x*x;}
+    }
     float inv=inversesqrt(reduce_sum(ss)/float(n)+1e-6);
     if(n==128u && p.d!=0u) {
         if(lane>=64) return;
@@ -40,6 +66,13 @@ void norm() {
             w[p.outv+(slot*2+group)*64+lane]=packHalf2x16(vec2(lo,hi));
             w[p.f+(slot*2+group)*64+lane]=packHalf2x16(vec2(readf(p.g+start+lane),readf(p.g+start+lane+64)));
         }
+    } else if(n==2048u && p.h!=0u) {
+        [[unroll]] for(uint u=0;u<16;u++) {
+            uint i=lane+128*u;
+            float v=readf(p.x+start+i)*inv*readf(p.b+i);
+            put(p.outv+start+i,v);
+            quantize((start+i)/32,v);
+        }
     } else {
         for(uint i=lane;i<n;i+=128) put(p.outv+start+i,readf(p.x+start+i)*inv*readf(p.b+i));
     }
@@ -51,54 +84,28 @@ void conv() {
     if(row>0) v+=readf(p.x+j-2048)*(readf(dyn+128)+readf(base+2048));
     if(p.d!=0) v+=readf(p.d+j);
     put(p.outv+j,v);
-}
-// Score 32 keys per tile. Each subgroup divides one 128-channel head
-// across its lanes, then the workgroup accumulates the tile's weighted V.
-void attention() {
-    uint head=gl_WorkGroupID.z,pos=w[p.c],end=pos+row+1;
-    uint start=max(w[p.c+2],end-min(end,2048u));
-    uint first=start+group*32;
-    uint q=p.x+(row*16+head)*128;
-    for(uint i=gl_SubgroupID;i<32;i+=gl_NumSubgroups) {
-        uint t=first+i, slot=t<pos ? t%2048 : 2048+t-pos;
-        float dotq=0;
-        if(t<end) for(uint j=gl_SubgroupInvocationID;j<64;j+=gl_SubgroupSize) {
-            vec2 key=unpackHalf2x16(w[p.a+(slot*2+head/8)*64+j]);
-            dotq+=dot(key,vec2(readf(q+j),readf(q+j+64)));
-        }
-        float v=subgroupAdd(dotq)*inversesqrt(128.0);
-        if(subgroupElect()) scores[i]=t<end ? v : -1e30;
-    }
-    barrier();
-    uint outp=p.outv+((row*16+head)*64+group)*130;
-    if(first>=end) { if(lane==0){put(outp,-1e30);put(outp+1,0);} return; }
-    if(lane==0) {
-        float peak=scores[0],sum=0;
-        for(uint i=1;i<32;i++) peak=max(peak,scores[i]);
-        for(uint i=0;i<32;i++) { scores[i]=exp(scores[i]-peak); sum+=scores[i]; }
-        put(outp,peak); put(outp+1,sum);
-    }
-    barrier();
-    float weighted=0;
-    for(uint i=0;i<min(32u,end-first);i++) {
-        uint t=first+i,slot=t<pos?t%2048:2048+t-pos;
-        vec2 v=unpackHalf2x16(w[p.b+(slot*2+head/8)*64+lane%64]);
-        weighted+=scores[i]*v[lane/64];
-    }
-    put(outp+2+lane,weighted);
+    if(p.h!=0) quantize(j/32,v);
 }
 void merge_attention() {
     uint base=p.x+(row*16+group)*64*130;
+    if(lane<64) { scores[lane]=readf(base+lane*130); sums[lane]=readf(base+lane*130+1); }
+    barrier();
     if(lane==0) {
         float peak=-1e30,total=0;
-        for(uint i=0;i<64;i++) peak=max(peak,readf(base+i*130));
-        for(uint i=0;i<64;i++) { scores[i]=exp(readf(base+i*130)-peak); total+=scores[i]*readf(base+i*130+1); }
+        for(uint i=0;i<64;i++) peak=max(peak,scores[i]);
+        for(uint i=0;i<64;i++) { scores[i]=exp(scores[i]-peak); total+=scores[i]*sums[i]; }
         partial[0]=1/total;
     }
     barrier();
     float v=0;
-    for(uint i=0;i<64;i++) if(scores[i]>0) v+=scores[i]*readf(base+i*130+2+lane);
-    put(p.outv+(row*16+group)*128+lane,v*partial[0]);
+    [[unroll]] for(uint i=0;i<64;i+=8) {
+        float x[8];
+        [[unroll]] for(uint k=0;k<8;k++) x[k]=readf(base+(i+k)*130+2+lane);
+        [[unroll]] for(uint k=0;k<8;k++) if(scores[i+k]>0) v+=scores[i+k]*x[k];
+    }
+    v*=partial[0];
+    put(p.outv+(row*16+group)*128+lane,v);
+    if(p.h!=0) quantize(((row*16+group)*128+lane)/32,v);
 }
 vec2 bf(uint word) { return uintBitsToFloat(uvec2(word<<16,word&0xffff0000u)); }
 void selector() {
@@ -115,7 +122,6 @@ void selector() {
 void main() {
     if(p.op==0) norm();
     else if(p.op==1) conv();
-    else if(p.op==2) attention();
     else if(p.op==3) merge_attention();
     else if(p.op==4) selector();
 }

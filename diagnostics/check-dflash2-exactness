@@ -1,0 +1,104 @@
+#!/usr/bin/env ruby
+# Monte Carlo exactness check for DFlash2 sampling (CPU only, no GPU).
+#
+# Runs the real DFlash2.propose/accept (and DFlash2.decode for the fixed
+# cutoff) against synthetic drafters and verifiers (test/dflash2_exactness_
+# support.rb) and G-tests the joint law of the first emitted tokens against
+# the exact target law. Variants:
+#   a plain             plain target sampling (harness self-check)
+#   b cutoff            fixed confidence cutoff 0.35 (current sampling mode);
+#                       "decode" runs the real DFlash2.decode loop and
+#                       "policy" the cutoff as a pre-draw policy through the
+#                       gate; both must reproduce "b cutoff" draw for draw
+#   c lookahead         negative control: window chosen after the draws from
+#                       the confidence that follows each draft; must FAIL
+#   c adaptive ...      AdaptiveWindow#choose after the draws (as greedy mode
+#                       does) with each card's cost table; must FAIL in the
+#                       trap world with the 7900 XTX table (run with 4x the
+#                       samples there), reported elsewhere
+#   d stand-in/erratic  pre-draw policies (continue?/observe/draft?)
+#   d policy            the policy given with --policy
+#
+#   diagnostics/check-dflash2-exactness [--samples 50000] [--seed 1]
+#     [--world bragi|mismatch|trap]... [--only SUBSTRING]...
+#     [--require FILE]... [--policy 'Ruby expression returning a new policy']
+#     [--proposer gate|direct] [--alpha 1e-3] [--power 1e-4]
+#
+# A policy answers continue?(confidence, index) before each draw and
+# observe(accepted, seconds) after each round, optionally draft? before a
+# round (false = one plain decode step) and observe_plain(seconds). The
+# expression is evaluated once per world, so every world gets a fresh one.
+# --proposer gate (default) feeds the policy to the current, unmodified
+# DFlash2.propose; --proposer direct calls
+# DFlash2.propose(handle,pos,anchor,8,sampling,rng,0.35,policy) for a propose
+# that takes the policy itself.
+#
+# Exit status 1 if an exact variant has p < alpha, a required negative
+# control has p >= power, or an equivalence check differs.
+require 'optparse'
+require_relative '../test/dflash2_exactness_support'
+
+E = Citron::DFlash2Exactness
+options = {samples: 50_000, seed: 1, worlds: [], only: [], alpha: 1e-3, power: 1e-4, proposer: :gate}
+OptionParser.new do |o|
+  o.on('--samples N', Integer) { |v| options[:samples] = v }
+  o.on('--seed N', Integer) { |v| options[:seed] = v }
+  o.on('--world NAME') { |v| options[:worlds] << v }
+  o.on('--only SUBSTRING') { |v| options[:only] << v }
+  o.on('--require FILE') { |v| require File.expand_path(v) }
+  o.on('--policy EXPR') { |v| options[:policy] = v }
+  o.on('--proposer KIND', %w[gate direct]) { |v| options[:proposer] = v.to_sym }
+  o.on('--alpha P', Float) { |v| options[:alpha] = v }
+  o.on('--power P', Float) { |v| options[:power] = v }
+end.parse!
+
+policy = (-> { TOPLEVEL_BINDING.eval(options[:policy]) } if options[:policy])
+variants = E.variants(policy: policy, proposer: E::PROPOSERS.fetch(options[:proposer]))
+worlds = E.worlds
+worlds = worlds.slice(*options[:worlds]) unless options[:worlds].empty?
+clock = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
+failures = []
+started = clock.()
+
+worlds.each do |name, (world, n)|
+  law = world.exact(n)
+  s = world.sampling
+  puts "world #{name}: T=#{s.temperature} top-p #{s.top_p} top-k #{s.top_k} presence #{s.presence_penalty}, " \
+       "first #{n} tokens, #{law.size} cells, #{options[:samples]} samples, seed #{options[:seed]}"
+  traces = {}
+  variants.each do |label, (expect, build)|
+    next unless options[:only].empty? || options[:only].any? { |o| label.include?(o) }
+    # Its bias is small (TV about 0.01): use four times the samples.
+    trap = name == 'trap' && label == 'c adaptive 7900xtx'
+    expect = :biased if trap
+    samples = trap ? 4*options[:samples] : options[:samples]
+    t = clock.()
+    r = E.check(world, build.(world), samples: samples, n: n, seed: options[:seed], law: law)
+    seconds = clock.()-t
+    st = r[:stats]
+    rounds = [st[:rounds], 1].max
+    verdict = case expect
+              when :exact then r[:p] >= options[:alpha] ? 'pass' : 'FAIL'
+              when :biased then r[:p] < options[:power] ? 'bias detected' : 'FAIL (bias not detected)'
+              else r[:p] < options[:power] ? 'bias detected' : 'no bias detected'
+              end
+    failures << "#{name}/#{label}" if verdict.start_with?('FAIL')
+    traces[label] = r[:trace]
+    puts format('  %-20s p=%-9.3g G=%7.1f df=%-4d TV=%.4f max|z|=%4.1f  %5.2f drafts/round %4.2f accepted, %d rounds, %d plain  %5.1f s  %s',
+                label, r[:p], r[:g], r[:df], r[:tv], r[:worst_z], st[:proposed].to_f/rounds,
+                st[:accepted].to_f/[st[:proposed], 1].max, st[:rounds], st[:plain], seconds, verdict)
+  end
+  ['b cutoff decode', 'b cutoff policy'].each do |label|
+    next unless traces['b cutoff'] && traces[label]
+    same = traces[label] == traces['b cutoff']
+    puts "  #{label} reproduces b cutoff draw for draw: #{same ? 'yes' : 'NO'}"
+    failures << "#{name}/#{label} equivalence" unless same
+  end
+end
+puts format('%.1f s total', clock.()-started)
+if failures.empty?
+  puts 'all checks passed'
+else
+  puts "failed: #{failures.join(', ')}"
+  exit 1
+end

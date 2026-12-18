@@ -176,6 +176,8 @@ module Citron
     def ordinary(model, vocab, ids, limit, start, sampling, capacity, batch, seed, layout, fill, langfix:, gpu_index:, looped:)
       layers = model.metadata.fetch('qwen4exp.block_count') - model.metadata.fetch('qwen4exp.nextn_predict_layers')
       embedding = Qwen4Embedding.new(model)
+      # The first batch's PLE rows load while the weights do.
+      embedding.prefetch(ids.first(batch))
       graphs = Qwen4CompletionGraph.groups(model,0...layers,capacity,batch,looped:looped,prompt_tokens:ids.size-1,prompt_cache_layer:layers-1)
       greedy = sampling.greedy_throughout?
       top_k = sampling.top_k
@@ -186,6 +188,14 @@ module Citron
         # Nothing has been submitted yet: the prefill workspace is free.
         fill&.call(active.first[1], graphs.first.workspace_bytes, nil)
         chain = active.map { |_,ctx,_| ctx }
+        # Gather a step's PLE rows while the groups before the first PLE layer
+        # run, then request the next batch's rows during the wait.
+        split = active.index { |g,_,_| g.ple_input }.to_i
+        run = lambda do |count,mode,ple,ahead|
+          Compute.check(Compute.run_chain(chain,count,mode,ple ? split : count) do |stage|
+            stage.zero? ? ple&.call : (embedding.prefetch(ahead) if ahead)
+          end)
+        end
         gib = 1024.0**3
         warn 'target device arenas %.3f GiB including %.3f GiB of weights, host transfers %.2f MiB' %
           [(graphs.sum(&:resident_arena_bytes)+graphs.first.workspace_bytes.to_i)/gib,graphs.sum(&:resident_weight_bytes)/gib,
@@ -199,13 +209,13 @@ module Citron
         prefill_seconds = prompt_eval_seconds = nil
         widths.each do |width, mode|
           while width > 1 && pos+width < ids.size
-            embedding.write_inputs(active,ids.slice(pos,width),start:pos,media:layout.media)
+            ple = embedding.write_inputs(active,ids.slice(pos,width),start:pos,media:layout.media,defer:split.positive?,prefetched:true)
             positions = (pos...pos+width).to_a.pack('L<*')
             rope = layout.rows(pos,width)
             active[0...-1].each do |g,_,arena|
               g.write_rows(arena,positions,rope)
             end
-            Compute.check(Compute.run_chain(chain,active.size-1,mode))
+            run.call(active.size-1,mode,ple,ids.slice(pos+width,batch))
             collect_gpu_times(active[0...-1], :prompt_times, full_times) if full_times && mode == 1
             pos += width
           end
@@ -222,7 +232,7 @@ module Citron
         profiled_steps = 0
         loop do
           prefill_seconds = clock-prompt_start if pos == ids.size-1
-          embedding.write_inputs(active,[id],start:pos,media:layout.media)
+          ple = embedding.write_inputs(active,[id],start:pos,media:layout.media,defer:split.positive?)
           position = [pos].pack('L<')
           rope = layout.rows(pos,1)
           active.each do |g,_,arena|
@@ -233,7 +243,7 @@ module Citron
           if history && pos >= ids.size
             history = graphs.last.write_penalty_history(active.last.last, history, [id])
           end
-          Compute.check(Compute.run_chain(chain, pos < ids.size ? active.size-1 : active.size, 0))
+          run.call(pos < ids.size ? active.size-1 : active.size,0,ple,nil)
           prompt_eval_seconds = clock-prompt_start if pos == ids.size
           if pos < ids.size
             id = ids[pos]

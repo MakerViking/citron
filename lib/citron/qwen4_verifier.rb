@@ -267,6 +267,7 @@ module Citron
       @images = images
       @layout = MRoPE::Layout.new([])
       @chain = active.map { |_,ctx,_| ctx }
+      @ple_split = active.index { |g,_,_| g.ple_input }.to_i
       @tokens = [] if track
       @initial_history = embedding.checkpoint if track
       @position = 0
@@ -353,7 +354,8 @@ module Citron
       @prefilling = true
       widths.each do |width,mode|
         while offset+width <= ids.size
-          forward(ids.slice(offset,width),mode,false)
+          # Each batch requests the PLE rows of the next one.
+          forward(ids.slice(offset,width),mode,false,prefetched:offset.positive?,ahead:ids.slice(offset+width,@batch))
           yield(@position-width,width) if block_given?
           offset += width
         end
@@ -447,8 +449,13 @@ module Citron
 
     private
 
-    def run(mode,head,checkpoint:false)
-      Compute.check(Compute.run_target(@chain,@active.size,head ? 1 : 0,mode,@deferred_restore || -1,checkpoint ? 1 : 0))
+    # The PLE gather runs while the restore and the groups before the first
+    # PLE layer do; the next batch's rows are requested during the wait.
+    def run(mode,head,checkpoint:false,ple:nil,ahead:nil)
+      count = head ? @active.size : @active.size-1
+      work = proc { |stage| stage.zero? ? ple&.call : (@embedding.prefetch(ahead) if ahead) } if ple || ahead
+      Compute.check(Compute.run_target(@chain,@active.size,head ? 1 : 0,mode,@deferred_restore || -1,checkpoint ? 1 : 0,
+                                       ple ? @ple_split : count,&work))
       @deferred_restore = nil
     end
 
@@ -458,9 +465,9 @@ module Citron
       raise ArgumentError, 'decode rows cannot be image rows' if count.times.any? { |i| @layout.image?(@position+i) }
     end
 
-    def forward(ids,mode,head,checkpoint:false)
+    def forward(ids,mode,head,checkpoint:false,prefetched:false,ahead:nil)
       raise RangeError, 'input exceeds context' if @position+ids.size > @capacity
-      @embedding.write_inputs(@active,ids,start:@position,media:@layout.media)
+      ple = @embedding.write_inputs(@active,ids,start:@position,media:@layout.media,defer:@ple_split.positive?,prefetched:prefetched)
       positions = (@position...@position+ids.size).to_a.pack('L<*')
       rope = @layout.rows(@position,ids.size)
       @active.each do |g,_,arena|
@@ -484,7 +491,7 @@ module Citron
         phase = @pending ? @langfix_phase.dup : @langfix_phase
         graph.write_langfix_phase(arena,phase,ids)
       end
-      run(mode,head,checkpoint:checkpoint)
+      run(mode,head,checkpoint:checkpoint,ple:ple,ahead:ahead)
       @pending_prompt_features = mode == 1 && @batch > Qwen4VerifierGraph::TAIL_WIDTH
       @tokens&.concat(ids) unless @pending
       @position += ids.size

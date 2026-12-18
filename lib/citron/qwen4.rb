@@ -1200,16 +1200,29 @@ module Citron
     # ids occupy slots start...start+ids.size. Image rows (id <|image_pad|>)
     # take their trunk input from the image's embeddings instead of the token
     # table, copied into every residual stream; PLE still hashes the id.
-    def write_inputs(active,ids,start: 0,media: [])
+    # Most PLE rows miss the page cache. With defer, the caller runs the
+    # returned PLE gather while the device executes the groups before it;
+    # prefetched says that prefetch already requested these rows.
+    def write_inputs(active,ids,start: 0,media: [],defer: false,prefetched: false)
       packed,rows = ple_rows(ids)
       graph,_,arena = active.first
       # A decode window can touch sixteen unrelated PLE rows per token.
-      prefetch = ids.size <= 8
-      @main.gather_packed(packed,@copies,prefetch:prefetch) { |bytes| arena.pointer(graph.input*4,bytes) }
+      @main.gather_packed(packed,@copies,prefetch:ids.size <= 8) { |bytes| arena.pointer(graph.input*4,bytes) }
       write_images(arena,graph.input,start,ids.size,media) unless media.empty?
-      active.each do |g,_,dst|
-        @shard.gather_packed(rows,prefetch:prefetch) { |bytes| dst.pointer(g.ple_input*4,bytes) } if g.ple_input
+      ple = lambda do
+        active.each do |g,_,dst|
+          @shard.gather_packed(rows,prefetch:!prefetched) { |bytes| dst.pointer(g.ple_input*4,bytes) } if g.ple_input
+        end
       end
+      return ple if defer
+      ple.call
+      nil
+    end
+
+    # Request the PLE rows of the inputs after the written ones, which only
+    # the history of written inputs selects.
+    def prefetch(ids)
+      @shard.prefetch(ple_rows(ids,advance:false).last) unless ids.empty?
     end
 
     def write_images(arena,input,start,count,media)
@@ -1229,13 +1242,13 @@ module Citron
     end
     private :write_images
 
-    def ple_rows(ids)
+    def ple_rows(ids,advance: true)
       raise RangeError, 'invalid token ID' unless ids.all? { |id| id.between?(0,@embedding.dims.last-1) }
       packed = ids.pack('L*')
       history = @history.pack('L*')
       rows = "\0" * (ids.size*@heads*4)
       Weights.ple_rows(packed,ids.size,history,@history.size,@multipliers,@offsets,@sizes,@per_gram,@eos,rows)
-      @history.replace(history.unpack('L*'))
+      @history.replace(history.unpack('L*')) if advance
       [packed,rows]
     end
     private :ple_rows

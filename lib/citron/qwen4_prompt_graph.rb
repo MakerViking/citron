@@ -55,7 +55,10 @@ module Citron
           end
           graph = new(model,slice,capacity,batch:batch,checkpoints:false,**args)
           break if graph.arena_bytes > 0xffff_ffff
-          if graph.ple_input && graph.ple_input >> 30 == 1
+          # The PLE layer starts a group, so the host gathers its rows while the
+          # layers before it run. A PLE input in the shared workspace also
+          # must not be overwritten by those layers' temporaries.
+          if graph.ple_input
             i = slice.index { |layer| model.metadata.fetch('qwen4exp.ple.layers').include?(layer) }
             if i && i.positive?
               split = i

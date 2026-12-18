@@ -876,7 +876,11 @@ void citron_local_copies(Compute *c, const VkBufferCopy *copies, uint32_t count)
 
 // Submit complete device-side schedules in order, with a single host wait for
 // the result. A speculative round can restore, checkpoint and verify here.
-static int run_sequence(Compute **groups, uint32_t count, const uint32_t *steps, uint32_t n) {
+// With work, stage 0 runs once only the first split groups of the last step
+// are queued and stage 1 once everything is, so host input preparation (for
+// the rest, or for the next call) overlaps the device instead of the wait.
+static int run_sequence(Compute **groups, uint32_t count, const uint32_t *steps, uint32_t n,
+                        uint32_t split, int (*work)(void *, int), void *arg) {
     if (!count || !n || n > 3) return VK_ERROR_INITIALIZATION_FAILED;
     VkCommandBuffer cmds[n * count];
     uint32_t total = 0;
@@ -891,14 +895,29 @@ static int run_sequence(Compute **groups, uint32_t count, const uint32_t *steps,
             cmds[total++] = cmd;
         }
     }
-    VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = total, .pCommandBuffers = cmds};
-    VkResult rc = vkQueueSubmit(groups[0]->queue, 1, &submit, VK_NULL_HANDLE);
-    return rc == VK_SUCCESS ? vkQueueWaitIdle(groups[0]->queue) : rc;
+    uint32_t last = steps[2*(n-1)];
+    if (work && split > last) return VK_ERROR_INITIALIZATION_FAILED;
+    uint32_t first = work ? total - last + split : total;
+    VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = first, .pCommandBuffers = cmds};
+    VkResult rc = first ? vkQueueSubmit(groups[0]->queue, 1, &submit, VK_NULL_HANDLE) : VK_SUCCESS;
+    if (rc != VK_SUCCESS) return rc;
+    if (work) {
+        // On failure the queued prefix still completes before the caller unwinds.
+        if (work(arg, 0)) { vkQueueWaitIdle(groups[0]->queue); return VK_SUCCESS; }
+        if (first < total) {
+            submit.commandBufferCount = total - first;
+            submit.pCommandBuffers = cmds + first;
+            rc = vkQueueSubmit(groups[0]->queue, 1, &submit, VK_NULL_HANDLE);
+        }
+        if (rc == VK_SUCCESS && work(arg, 1)) { vkQueueWaitIdle(groups[0]->queue); return VK_SUCCESS; }
+    }
+    VkResult idle = vkQueueWaitIdle(groups[0]->queue);
+    return rc == VK_SUCCESS ? idle : rc;
 }
 
-int citron_run_chain(Compute **groups, uint32_t count, int mode) {
+int citron_run_chain(Compute **groups, uint32_t count, int mode, uint32_t split, int (*work)(void *, int), void *arg) {
     uint32_t step[] = {count,(uint32_t)mode};
-    return run_sequence(groups,count,step,1);
+    return run_sequence(groups,count,step,1,split,work,arg);
 }
 
 // Feature injection writes committed K/V. Queue it immediately before the
@@ -906,17 +925,18 @@ int citron_run_chain(Compute **groups, uint32_t count, int mode) {
 int citron_run_draft(Compute *c, uint32_t inject_mode) {
     if (inject_mode!=2 && inject_mode!=3) return VK_ERROR_INITIALIZATION_FAILED;
     uint32_t steps[]={1,inject_mode,1,0};
-    return run_sequence(&c,1,steps,2);
+    return run_sequence(&c,1,steps,2,0,NULL,NULL);
 }
 
 // Prefix restoration is optional and belongs to the next target read. The
 // selected experts themselves are discovered entirely inside the FFN shaders.
-int citron_run_target(Compute **groups, uint32_t count, int head, uint32_t mode, int restore, int checkpoint) {
+int citron_run_target(Compute **groups, uint32_t count, int head, uint32_t mode, int restore, int checkpoint,
+                      uint32_t split, int (*work)(void *, int), void *arg) {
     if (count < 2 || restore < -1 || (restore > 13 && restore != 24)) return VK_ERROR_INITIALIZATION_FAILED;
     uint32_t steps[6], n = 0, trunk = count-1;
     if (restore >= 0) { steps[2*n] = trunk; steps[2*n+1] = (uint32_t)restore; ++n; }
     if (checkpoint) { steps[2*n] = trunk; steps[2*n+1] = 5; ++n; }
     steps[2*n] = head ? count : trunk;
     steps[2*n+1] = mode;
-    return run_sequence(groups,count,steps,n+1);
+    return run_sequence(groups,count,steps,n+1,split,work,arg);
 }

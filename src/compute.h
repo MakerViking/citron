@@ -44,6 +44,7 @@ void citron_link(Compute *dst, Compute *src, uint64_t input, uint64_t output, ui
 int citron_begin_prompt(Compute *c);
 int citron_begin_extra(Compute *c, unsigned slot);
 void citron_local_copies(Compute *c, const VkBufferCopy *copies, uint32_t count);
-int citron_run_chain(Compute **groups, uint32_t count, int mode);
+int citron_run_chain(Compute **groups, uint32_t count, int mode, uint32_t split, int (*work)(void *, int), void *arg);
 int citron_run_draft(Compute *c, uint32_t inject_mode);
-int citron_run_target(Compute **groups, uint32_t count, int head, uint32_t mode, int restore, int checkpoint);
+int citron_run_target(Compute **groups, uint32_t count, int head, uint32_t mode, int restore, int checkpoint,
+                      uint32_t split, int (*work)(void *, int), void *arg);

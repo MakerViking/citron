@@ -114,12 +114,13 @@ module Citron
         @backoff = MIN_PLAIN
       end
 
-      # A new request keeps the learned acceptance and costs but measures
-      # drafting again before any plain run.
+      # A new request keeps the learned acceptance and costs but measures its
+      # own drafting rate before any plain run.
       def restart
         @plain_left = 0
         @backoff = MIN_PLAIN
         @probe_left = PROBE if @draft_tokens
+        @draft_tokens = @draft_seconds = nil
         self
       end
 
@@ -173,7 +174,7 @@ module Citron
           @plain_left -= 1
           return true
         end
-        return false if @rounds < FALLBACK_ROUNDS || @probe_left.positive?
+        return false if @rounds < FALLBACK_ROUNDS || @probe_left.positive? || !@draft_tokens
         plain = @plain || @unit*PLAIN_RELATIVE_COST
         if @draft_tokens/@draft_seconds >= MARGIN/plain
           @backoff = MIN_PLAIN
@@ -214,8 +215,8 @@ module Citron
         # adaptive is false with --no-dflash2-adaptive, so no safe navigation.
         fallback = pos+width<=capacity && adaptive && adaptive.plain?
         if pos+width>capacity || fallback
-          t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
           handle.flush_injection
+          t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
           anchor = sampling.sample(v.step(anchor),rng)
           handle.inject(pos,1)
           seconds = Process.clock_gettime(Process::CLOCK_MONOTONIC)-t

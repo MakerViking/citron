@@ -20,9 +20,12 @@ module Citron
 
     # encoder: the Citron::ImageEncoder (or nil). It is attached to every
     # target graph this cache builds and detached before the graph is freed.
+    # sampled_window: false keeps sampled requests on the fixed confidence
+    # cutoff, whose output a seed reproduces (--no-dflash2-adaptive).
     def initialize(model, vocab, capacity, draft: nil, looped: nil, langfix: false, gpu_index: nil, sessions: 4, ram_mib: 8192,
-                   encoder: nil)
+                   encoder: nil, sampled_window: true)
       @encoder = encoder
+      @use_sampled_window = sampled_window
       @looped = Weights.loop_adapter(looped) if looped
       @langfix = langfix
       @session_limit, @budget = sessions, ram_mib*1024**2
@@ -121,7 +124,9 @@ module Citron
         @drafter.inject(boundary,1,defer:true)
         # The sampled policy keeps what it learned across requests on the same
         # graph (it only shapes later rounds, so the output stays exact).
-        adaptive = sampling.greedy_throughout? ? DFlash2::AdaptiveWindow.new : (@sampled_window ||= DFlash2::SampledWindow.new).restart
+        adaptive = if sampling.greedy_throughout? then DFlash2::AdaptiveWindow.new
+                   elsif @use_sampled_window then (@sampled_window ||= DFlash2::SampledWindow.new).restart
+                   end
         DFlash2.decode(@target,@drafter,@vocab,token,limit,@capacity,8,sampling,rng,
                        Random.new(seed ^ 0x85ebca6b),0.35,adaptive,&emit)
       else

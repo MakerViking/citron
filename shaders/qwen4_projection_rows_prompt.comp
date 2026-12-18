@@ -1,0 +1,52 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_clustered : require
+// qwen4_projection_prompt with CLUSTER_ROWS rows per 32-lane cluster instead
+// of two, for wide inputs with few rows (the 8192 x 260 hyperconnection
+// down/inject projection). Every workgroup reads each activation block once
+// for all of its rows, which on RDNA2 bounds these projections. The per-lane
+// block order and the clustered reduction are those of
+// qwen4_projection_prompt, so every output is bit-identical
+// (diagnostics/check-dense-prefill).
+layout(local_size_x=128) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(constant_id=0) const uint first_format=40;
+layout(push_constant) uniform Params { uint x,qx,outvec,cols,a,b,residual,inv,tables,rows,first_row; } p;
+#include "tile_dot.glsl"
+
+#ifndef TOKEN_TILE
+#define TOKEN_TILE 16
+#endif
+#ifndef CLUSTER_ROWS
+#define CLUSTER_ROWS 5
+#endif
+void main() {
+    uint group=gl_WorkGroupID.y*gl_NumWorkGroups.x+gl_WorkGroupID.x;
+    uint token=TOKEN_TILE*(group%gl_NumWorkGroups.y);
+    uint fmt=(first_format&255u)-32;
+    const uint width=32, step=128/width;
+    uint row=p.first_row+CLUSTER_ROWS*step*(group/gl_NumWorkGroups.y)+gl_LocalInvocationIndex/width;
+    uint blocks=p.cols/32, lane=gl_LocalInvocationIndex%width;
+    float sums[TOKEN_TILE][CLUSTER_ROWS];
+    [[unroll]] for(uint t=0;t<TOKEN_TILE;t++) [[unroll]] for(uint r=0;r<CLUSTER_ROWS;r++) sums[t][r]=0;
+    for(uint k=lane;k<blocks;k+=width) {
+        QuantBlock a[CLUSTER_ROWS];
+        [[unroll]] for(uint r=0;r<CLUSTER_ROWS;r++) load_quant_block(p.a,fmt,min(row+r*step,p.rows-1)*blocks+k,a[r]);
+        [[unroll]] for(uint t=0;t<TOKEN_TILE;t++) {
+            uint q=p.qx+((token+t)*blocks+k)*10;
+            float scale=uintBitsToFloat(w[q]);
+            [[unroll]] for(uint r=0;r<CLUSTER_ROWS;r++) sums[t][r]+=quant_dot(a[r],fmt,q,scale);
+        }
+    }
+    [[unroll]] for(uint t=0;t<TOKEN_TILE;t++) [[unroll]] for(uint r=0;r<CLUSTER_ROWS;r++) {
+        float value=subgroupClusteredAdd(sums[t][r],32);
+        uint at=row+r*step;
+        if(lane==0 && at<p.rows) {
+            uint i=(token+t)*p.rows+at;
+            if(p.inv!=0) value*=uintBitsToFloat(w[p.inv+token+t]);
+            if(p.residual!=0) value+=uintBitsToFloat(w[p.residual+i]);
+            w[p.outvec+i]=floatBitsToUint(value);
+        }
+    }
+}

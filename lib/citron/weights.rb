@@ -88,6 +88,12 @@ module Citron
         data
       end
 
+      # Start page-cache reads of rows that a later gather_packed will consume.
+      def prefetch(ids)
+        status = Weights.prefetch_rows(@data,@type,@cols,@rows,ids,ids.bytesize/4)
+        raise RangeError, 'invalid embedding row' unless status.zero?
+      end
+
       def close
         Weights.unmap_weights(@mapping) if @mapping
         @mapping = nil

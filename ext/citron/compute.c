@@ -117,23 +117,52 @@ static unsigned chain_count(VALUE array, VALUE count) {
     return n;
 }
 
-static VALUE run_chain(VALUE self, VALUE array, VALUE count, VALUE mode) {
+// The block gets stage 0 once the groups before split are queued, and stage 1
+// once all are; the host wait follows it.
+static VALUE yield_work(VALUE stage) { return rb_yield(stage); }
+
+static int host_work(void *arg, int stage) {
+    int *state = arg;
+    rb_protect(yield_work, INT2FIX(stage), state);
+    return *state;
+}
+
+static uint32_t split_index(VALUE split, unsigned n) {
+    if (NIL_P(split)) return n;
+    unsigned i = NUM2UINT(split);
+    if (i > n) rb_raise(rb_eRangeError, "split exceeds chain count");
+    return i;
+}
+
+static VALUE run_chain(int argc, VALUE *argv, VALUE self) {
+    VALUE array, count, mode, split;
+    rb_scan_args(argc, argv, "31", &array, &count, &mode, &split);
     unsigned n = chain_count(array, count);
+    uint32_t first = split_index(split, n);
+    int block = rb_block_given_p(), state = 0;
     VALUE storage;
     Compute **items = RB_ALLOCV_N(Compute *, storage, n);
     chain(array, items, n);
-    int status = citron_run_chain(items, n, NUM2INT(mode));
+    int status = citron_run_chain(items, n, NUM2INT(mode), first, block ? host_work : NULL, &state);
     RB_ALLOCV_END(storage);
+    if (state) rb_jump_tag(state);
     return INT2NUM(status);
 }
 
-static VALUE run_target(VALUE self, VALUE array, VALUE count, VALUE head, VALUE mode, VALUE restore, VALUE checkpoint) {
+static VALUE run_target(int argc, VALUE *argv, VALUE self) {
+    VALUE array, count, head, mode, restore, checkpoint, split;
+    rb_scan_args(argc, argv, "61", &array, &count, &head, &mode, &restore, &checkpoint, &split);
     unsigned n = chain_count(array, count);
+    int with_head = NUM2INT(head);
+    uint32_t first = split_index(split, with_head || !n ? n : n-1);
+    int block = rb_block_given_p(), state = 0;
     VALUE storage;
     Compute **items = RB_ALLOCV_N(Compute *, storage, n);
     chain(array, items, n);
-    int status = citron_run_target(items, n, NUM2INT(head), NUM2UINT(mode), NUM2INT(restore), NUM2INT(checkpoint));
+    int status = citron_run_target(items, n, with_head, NUM2UINT(mode), NUM2INT(restore), NUM2INT(checkpoint),
+                                   first, block ? host_work : NULL, &state);
     RB_ALLOCV_END(storage);
+    if (state) rb_jump_tag(state);
     return INT2NUM(status);
 }
 
@@ -321,8 +350,8 @@ void citron_init_compute(VALUE citron) {
     rb_define_singleton_method(mod, "mapped", mapped, 1);
     rb_define_singleton_method(mod, "compact_staging", compact, 3);
     rb_define_singleton_method(mod, "transfer_address", transfer, 3);
-    rb_define_singleton_method(mod, "run_chain", run_chain, 3);
-    rb_define_singleton_method(mod, "run_target", run_target, 6);
+    rb_define_singleton_method(mod, "run_chain", run_chain, -1);
+    rb_define_singleton_method(mod, "run_target", run_target, -1);
     rb_define_singleton_method(mod, "workspace_masks", r_workspace_masks, 3);
     rb_define_singleton_method(mod, "device_name", r_device_name, 1);
     rb_define_singleton_method(mod, "host_table_offset", r_host_table_offset, 1);

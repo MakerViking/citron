@@ -76,12 +76,12 @@ all: build/qwen4_expert_prompt.spv
 build/qwen4_expert_prompt.spv: shaders/tile_matvec.comp | build
 	glslc --target-env=vulkan1.3 -O -DEXPERT_PAIRS -DTOKEN_TILE=2 $< -o $@
 
-all: build/dflash2.spv build/dflash2_features.spv build/dflash2_top16.spv $(foreach n,2 4 8,build/dflash2_head$(n).spv)
+all: build/dflash2.spv build/dflash2_features.spv build/dflash2_top16.spv build/dflash2_attention.spv $(foreach n,2 4 8,build/dflash2_head$(n).spv)
 
 build/dflash2_head%.spv: shaders/tile_matvec.comp shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl | build
 	glslc --target-env=vulkan1.3 -DDFLASH_TARGET_HEAD -DTOKEN_TILE=$* -O $< -o $@
 
-build/dflash2_features.spv build/dflash2_top16.spv: build/%.spv: shaders/%.comp | build
+build/dflash2_features.spv build/dflash2_top16.spv build/dflash2_attention.spv: build/%.spv: shaders/%.comp | build
 	glslc --target-env=vulkan1.3 -O $< -o $@
 
 build/dflash2.spv: shaders/dflash2.comp | build

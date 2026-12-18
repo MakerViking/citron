@@ -197,9 +197,9 @@ layers.each do |layer|
     stages = {ref_gu: (0...grids.size), ref_down: (grids.size + (jobs*rows/32+32767)/32768...dispatches.size)}
     candidates.each do |c|
       fused = false
-      down_rows = Integer(ENV.fetch('DOWN_ROWS',4))
+      down_rows = Integer(ENV.fetch('DOWN_ROWS',8))
       first = dispatches.size
-      waves = Integer(ENV.fetch('WAVES',4))
+      waves = Integer(ENV.fetch('WAVES',2))
       gu.call(cand_hidden,kernels.fetch([c,:gu]),rows/(2*waves),0)
       stages[[c,:gu]] = (first...dispatches.size)
       quantize.call(cand_hidden,cand_hq) unless fused

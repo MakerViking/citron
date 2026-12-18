@@ -15,8 +15,10 @@
 // Gate/up (second_format != 0, 2048 columns): lane l of a wave owns blocks l
 // and l+32 of two rows of both matrices. Down (512 columns): a 16-lane
 // cluster owns one block per lane of DOWN_ROWS rows; a wave holds two clusters.
+// On an RX 6900 XT two waves per workgroup and eight down rows per cluster run
+// about 2% faster than four of each (diagnostics/check-qwen4-routed).
 #ifndef WAVES
-#define WAVES 4
+#define WAVES 2
 #endif
 layout(local_size_x=32*WAVES) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
@@ -27,7 +29,7 @@ layout(push_constant) uniform Params { uint x,qx,outvec,cols,a,b,residual,inv,ta
 #include "tile_dot.glsl"
 
 #ifndef DOWN_ROWS
-#define DOWN_ROWS 4
+#define DOWN_ROWS 8
 #endif
 const bool FUSED=second_format!=0;
 // Per-lane values per assignment and assignments per reduction batch.

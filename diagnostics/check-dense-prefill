@@ -6,7 +6,8 @@
 # word must match. Also times both kernels (median of the repeats).
 #   diagnostics/check-dense-prefill MODEL.gguf [tokens] [repeats]
 # By default the candidates are the Qwen4::BUTTERFLY_PANELS kernels the
-# graph schedules without matrix cores. CANDIDATE_SPV (with CANDIDATE_BM rows and CANDIDATE_BN tokens per
+# graph schedules without matrix cores, and qwen4_projection5_prompt for the
+# 8192-column hyperconnection projection. CANDIDATE_SPV (with CANDIDATE_BM rows and CANDIDATE_BN tokens per
 # workgroup, CANDIDATE_WAVE32=0/1, CANDIDATE_GEMM=1 for qwen4_gemm_dot4's
 # specialization and fused-row layout) tests any other build on every case.
 require_relative '../lib/citron/qwen4'
@@ -76,6 +77,10 @@ File.open(model.path, 'rb') do |io|
       gemm_bm = Integer(ENV.fetch('CANDIDATE_BM'))
       gemm_tokens = Integer(ENV.fetch('CANDIDATE_BN'))
       gemm_wave32 = ENV.fetch('CANDIDATE_WAVE32', '1') == '1'
+    elsif !panel && cols == 8192 && !second_t
+      # The hyperconnection down/inject projection without matrix cores.
+      gemm_path = File.join(build, 'qwen4_projection5_prompt.spv')
+      gemm_bm, gemm_tokens, gemm_wave32 = 20, 16, false
     else
       name, rows_per_cluster, gemm_tokens = Citron::Qwen4::BUTTERFLY_PANELS[[cols, !second_t.nil?]]
       next puts("#{label}: no RDNA2 candidate") unless panel && name && (tokens % gemm_tokens).zero?

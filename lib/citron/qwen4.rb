@@ -720,6 +720,15 @@ module Citron
             return
           end
         end
+        # Without matrix cores the 8192-column hyperconnection projections (260
+        # rows) are bound by activation reads. Five rows per lane cluster read
+        # each activation block once per 20 rows, with the same sums.
+        if !@matrix && @batch >= 64 && (@batch % 16).zero? && (first & 255) >= 32 && (first & 1536).zero? &&
+           second.zero? && args[3] == 8192 && args[9] < 512
+          projection = prompt_kernel('qwen4_projection5_prompt', [first,second])
+          @prompt_dispatches << [projection,args.pack('L16'),(args[9]+19)/20,@batch/16]
+          return
+        end
         # Wider projections amortize each weight load across 32 prompt positions.
         if @batch >= 64 && (first & 255) >= 32 && second.zero?
           wide = args[3] >= 1024 && args[9] >= 512
@@ -756,9 +765,9 @@ module Citron
           end
           if !@matrix
             # RDNA2: same arithmetic, cross-lane sums through shared memory.
-            # Gate/up covers 8 rows per workgroup, down 32.
+            # Gate/up covers 4 rows per workgroup, down 32.
             projection = prompt_kernel('qwen4_routed_dot4',[first,second])
-            @prompt_dispatches << [projection,args.pack('L16'),args[9]/(second.zero? ? 32 : 8),segments]
+            @prompt_dispatches << [projection,args.pack('L16'),args[9]/(second.zero? ? 32 : 4),segments]
             return
           end
           projection = prompt_kernel('qwen4_segment_prompt',[first,second])

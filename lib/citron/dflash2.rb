@@ -6,12 +6,17 @@ module Citron
     # For greedy decoding, estimate the chance of reaching each proposal and
     # trade the expected committed prefix against the measured whole-round cost.
     class AdaptiveWindow
-      # Relative round costs seeded from the 7900 XTX Q4 width replay, including
-      # drafting. Width five interpolates its neighbors; all widths learn online.
+      # Relative round costs, including drafting; all widths learn online.
+      # The matrix-core table is seeded from the 7900 XTX Q4 width replay, where
+      # width five interpolates its neighbors. The 6900 XT table is the median
+      # round of each width when the window cycles through all widths on the
+      # English, code and Python prompts.
       RELATIVE_COST = [1.0,1.20,1.25,1.31,1.52,1.72,1.75,1.69].freeze
+      RDNA2_RELATIVE_COST = [1.0,1.08,1.19,1.28,1.39,1.50,1.60,1.68].freeze
       attr_reader :shortened, :lengthened
 
-      def initialize
+      def initialize(relative_cost = Compute.matrix? ? RELATIVE_COST : RDNA2_RELATIVE_COST)
+        @relative_cost = relative_cost
         @hits = Array.new(8,0.0)
         @seen = Array.new(8,0.0)
         @cost = Array.new(8)
@@ -40,7 +45,7 @@ module Citron
 
       def observe(accepted,seconds)
         n = @selected.size
-        unit = seconds/RELATIVE_COST.fetch(n)
+        unit = seconds/@relative_cost.fetch(n)
         @unit = @unit ? 0.9*@unit+0.1*unit : unit
         @cost[n] = 0.8*cost(n)+0.2*seconds
         @rounds += 1
@@ -57,7 +62,7 @@ module Citron
       private
 
       def bucket(p) = [(p*8).to_i,7].min
-      def cost(n) = @cost[n] || @unit*RELATIVE_COST.fetch(n)
+      def cost(n) = @cost[n] || @unit*@relative_cost.fetch(n)
     end
 
     def self.decode(v, handle, vocab, anchor, limit, capacity, width, sampling, rng, draft_rng, confidence, adaptive)

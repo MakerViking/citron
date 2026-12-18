@@ -65,9 +65,6 @@ void main() {
         if(second_format>=32) load_quant_block(second,second_format-32,index,b);
 #endif
         [[unroll]] for(uint t=0;t<TOKEN_TILE;t++) {
-#ifdef PARTIAL_WINDOW
-            if(t>=p.used) break;
-#endif
 #ifdef EXPERT_TILE
             if(jobs[t]==0xffffffffu) continue;
             uint input_row=p.slot_input!=0 ? jobs[t] : jobs[t]/p.used;
@@ -94,9 +91,6 @@ void main() {
         }
     }
     [[unroll]] for(uint t=0;t<TOKEN_TILE;t++) {
-#ifdef PARTIAL_WINDOW
-        if(t>=p.used) break;
-#endif
 #ifdef EXPERT_TILE
         if(jobs[t]==0xffffffffu) continue;
         uint output_row=jobs[t];

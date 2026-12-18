@@ -37,12 +37,10 @@ all: build/attention_tile_prompt.spv build/prepare_prompt.spv
 build/%_prompt.spv: shaders/%.comp shaders/token_dispatch.glsl | build
 	glslc --target-env=vulkan1.3 -DPROMPT -O $< -o $@
 
-all: build/tile_prompt.spv build/qwen4_verify2.spv build/qwen4_verify4.spv build/qwen4_verify_partial.spv
+VERIFY_TILES = $(foreach n,2 3 4 5 6 7,qwen4_verify$(n))
+all: build/tile_prompt.spv $(addprefix build/,$(addsuffix .spv,$(VERIFY_TILES)))
 
-build/qwen4_verify_partial.spv: shaders/tile_matvec.comp shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl | build
-	glslc --target-env=vulkan1.3 -DTOKEN_TILE=8 -DPARTIAL_WINDOW -O $< -o $@
-
-build/qwen4_verify2.spv build/qwen4_verify4.spv: build/qwen4_verify%.spv: shaders/tile_matvec.comp shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl | build
+$(addprefix build/,$(addsuffix .spv,$(VERIFY_TILES))): build/qwen4_verify%.spv: shaders/tile_matvec.comp shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl | build
 	glslc --target-env=vulkan1.3 -DTOKEN_TILE=$* -O $< -o $@
 
 build/tile_prompt.spv: shaders/tile_matvec.comp | build
@@ -272,7 +270,7 @@ WORKSPACE_SHADERS = $(SELECT_STAGES) attention_tile attention_tile_prompt attent
     qwen4_delta_prompt qwen4_delta_wave qwen4_router8_prompt qwen4_segment_prompt qwen4_routed_dot4 qwen4_router_prompt qwen4_transpose_input \
     qwen4_half_planes_prompt qwen4_pool_prompt qwen4_scores_prompt qwen4_scores_rdna2 qwen4_scores_short qwen4_scores_matrix qwen4_cutoff_prompt qwen4_sparse_qk \
     qwen4_sparse_value qwen4_sparse_end qwen4_sparse_matrix qwen4_sparse_gated qwen4_sparse_matrix_end qwen4_sparse_dot4 qwen4_sparse_dot4_split qwen4_mixer_down qwen4_recurrent_pack qwen4_dense_wmma qwen4_backbone_wmma qwen4_hc_wmma qwen4_small_wmma qwen4_routed_wmma $(VERIFY_FFN) qwen4_ffn_input qwen4_ffn_gate qwen4_ffn_down qwen4_norm_decode qwen4_norm_scalar qwen4_delta_scalar \
-    qwen4_verify_delta qwen4_delta_commit qwen4_attention_prompt qwen4_verify_partial qwen4_verify4 qwen4_verify2 qwen4_expert_prompt qwen4_expert_tile4 qwen4_expert_tile16 \
+    qwen4_verify_delta qwen4_delta_commit qwen4_attention_prompt $(VERIFY_TILES) qwen4_expert_prompt qwen4_expert_tile4 qwen4_expert_tile16 \
     qwen4_mix_q8 qwen4_cutoff qwen4_iq4_matrix_prompt qwen4_q8_matrix_prompt qwen4_routed16_prompt qwen4_projection32_prompt qwen4_panel2_butterfly qwen4_panel2_pair_butterfly qwen4_panel4_butterfly qwen4_panel1_butterfly8 qwen4_panel1_butterfly16
 all: $(addprefix build/workspace/,$(addsuffix .spv,$(WORKSPACE_SHADERS)))
 

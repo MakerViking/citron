@@ -23,7 +23,22 @@ These figures come from a 16K-token prompt with greedy decoding and prefill batc
 - **Image input** (`--mmproj`): the GPU image encoder takes 0.1 s for a 512² image, 0.3 s for 1024×768 and 1.4 s for a 1920×1080 screenshot (llama.cpp's CPU encoder: 0.8 s, 5 s and 17 s). It adds under 5 MiB of VRAM, so the fitted context does not change. It needs about 0.9 GB more RAM, plus 0.9 GB of pinned memory after the first image.
 - **Earlier setup for comparison:** llama.cpp (Vulkan, UD-Q3_K_XL, 6 MoE layers on the CPU) on the same machine decoded at about 44 tok/s with a 32K context.
 
-[benchmark.md](benchmark.md) holds upstream's RX 7900 XTX benchmarks. It has not been updated for this card.
+### Compared with upstream on the RX 7900 XTX
+
+Same benchmark as upstream's 64K table in [benchmark.md](benchmark.md#q4-and-iq3-against-llamacpp-and-strata-at-64k): Strata's frozen 65,024-token trial-zero prompts, a 65,536-token context, IQ3_XXS GSQ-RCO, greedy, 256 output tokens, `bin/citron-bench ordinary|dflash`. Each cell is **prompt eval / decode** in tokens/s, one run each.
+
+| Prompt | DFlash2 | RX 6900 XT (this port) | RX 7900 XTX (upstream `e5cbe3f`) | 6900 XT as % of 7900 XTX |
+| --- | --- | ---: | ---: | ---: |
+| English | Off | 3,284 / 135.4 | 4,537 / 161.85 | 72% / 84% |
+| English | On | 3,438 / 149.7 | 4,080 / 202.11 | 84% / 74% |
+| Python | Off | 3,418 / 135.9 | 4,512 / 159.71 | 76% / 85% |
+| Python | On | 3,447 / 222.7 | 4,065 / 281.28 | 85% / 79% |
+
+- **Hardware gap:** the 6900 XT has about half the memory bandwidth of the 7900 XTX (512 vs 960 GB/s) and no matrix cores, so prefill uses packed int8 dot products instead of WMMA.
+- **DFlash2 prefill:** on the 6900 XT, DFlash2 prefills at the same batch of 1024 as ordinary generation, so it loses no prefill speed. Upstream's `e5cbe3f` verifier prefilled at a narrower width. Upstream's later `96819db` closes that gap on the 7900 XTX: 4,556 / 180.27 ordinary and 4,558 / 234.54 with DFlash2 on English, in a 256K window that does not fit on a 16 GiB card.
+- **Output:** DFlash2 output is byte-identical to ordinary output on both prompts. The Python answers list all three secret codes. On the English prompt, the 6900 XT's greedy answer declined to list the codes and wrote the auditing guide. Greedy text differs between the two cards because their arithmetic differs.
+
+[benchmark.md](benchmark.md) holds upstream's full RX 7900 XTX benchmarks. It has not been updated for this card.
 
 ## What changed from upstream
 

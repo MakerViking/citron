@@ -31,7 +31,7 @@ float score(uint i,uint head) {
 }
 
 void main() {
-    uint lane=gl_LocalInvocationIndex, group=gl_WorkGroupID.x, row=gl_WorkGroupID.y, kv=gl_WorkGroupID.z;
+    uint lane=gl_LocalInvocationIndex, group=gl_WorkGroupID.y, row=gl_WorkGroupID.x, kv=gl_WorkGroupID.z;
     uint pos=w[p.params], end=pos+row+1;
     uint start=max(w[p.params+2],end-min(end,2048u));
     uint first=start+group*32;

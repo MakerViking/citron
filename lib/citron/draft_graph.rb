@@ -335,7 +335,8 @@ module Citron
         convolution(b+'attn',@norm,@convolved,0,prepare:true)
         kv(i,n,@convolved,2) { matrix(b+'attn_q.weight',@convolved,@proj,n,prepared:true) }
         dispatch(0,[16,n],0,@proj,@q,128,@weights.fetch(b+'attn_q_norm.weight'),16,@params,0)
-        dispatch(kernel('dflash2_attention'),[64,n,2],@q,@tiles,*@kv[i],@params)
+        # Rows vary fastest, so the eight reads of each K/V tile run close together.
+        dispatch(kernel('dflash2_attention'),[n,64,2],@q,@tiles,*@kv[i],@params)
         dispatch(0,[16,n],3,@tiles,@convolved,0,0,0,0,0,0,0,@qx)
         matrix(b+'attn_output.weight',@convolved,@proj,n,prepared:true)
         convolution(b+'attn',@proj,@hidden,1,residual)
@@ -349,7 +350,7 @@ module Citron
       end
       @stage='output norm and selector gate'
       norm(residual,@norm,'output_norm.weight',n)
-      matrix('selector_hidden.weight',@norm,@gate,n,prepared:true)
+      matrix('selector_hidden.weight',@norm,@gate,n,prepared:true,join:false) # runs alongside the head
       @stage='vocabulary projection'
       matrix('output.weight',@norm,@logits,n,prepared:true)
       @stage='candidate selection'

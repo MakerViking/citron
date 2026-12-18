@@ -103,9 +103,9 @@ parser = OptionParser.new do |o|
   o.on('--profile MODE', %w[full last decode weights gate-replay draft] + ('2'..'8').to_a, 'Ordinary: full or last prefill batch, decode, per-weight timings, or immediate gate-replay. DFlash2: full prefill or draft GPU timings. Strata: full prefill timing. Verifier: 2 through 8 rows') { |v| options[:profile] = v }
   o.on('--fixed-window N', %w[1 8], 'Time eight-row DFlash2 rounds, or one row with the Strata drafter resident') { |v| options[:fixed_window] = v }
   o.on('--dflash2-width N', '--draft-width N', %w[2 4 8], 'Citron DFlash2 block width including the anchor (default 8)') { |v| options[:draft_width] = v }
-  o.on('--dflash2 POLICY', %w[off cutoff adaptive], 'Citron generation: off (ordinary), cutoff, or adaptive (greedy)') { |v| options[:dflash2] = v }
+  o.on('--dflash2 POLICY', %w[off cutoff adaptive], 'Citron generation: off (ordinary), cutoff, or adaptive (the default)') { |v| options[:dflash2] = v }
   o.on('--dflash2-confidence P', Float, 'Citron draft confidence cutoff (default 0.35)') { |v| options[:confidence] = v }
-  o.on('--[no-]dflash2-adaptive', 'Use adaptive greedy verification in Citron dflash mode') { |v| options[:adaptive] = v }
+  o.on('--[no-]dflash2-adaptive', 'Use adaptive verification in Citron dflash mode (greedy or sampled)') { |v| options[:adaptive] = v }
   o.on('--adaptive-window', 'Alias for --dflash2 adaptive') { options[:dflash2] = 'adaptive' }
   o.on('--prefill-batch N', '--batch N', Integer, 'Override the prompt batch width') { |v| options[:batch] = v }
   o.on('--label NAME', 'Save stdout as NAME.txt and stderr as NAME.log in build/iterate') { |v| options[:label] = v }
@@ -334,4 +334,4 @@ if options[:expect]
   puts "Output matches #{options[:expect]}"
 end
 log = %w[verify routes].include?(mode) ? base+'.txt' : base+'.log'
-File.foreach(log) { |line| puts line if line.start_with?('adaptive window:', 'strata prefill timing:', 'prefill GPU ', 'draft GPU ', 'llama.cpp timings','segment ','fetch ') || line.include?('eval time =') || line.match?(/^(first token|decode |speculation +[0-9]|dflash2 +[0-9]|prompt eval \d+ tokens|prompt \d+, first token|\d+ rounds,|[\d.]+ ms\/round|prefill +\d+ tokens|\d+ accepted-prefix cases|ordinary scalar step)/) }
+File.foreach(log) { |line| puts line if line.start_with?('adaptive window:', 'strata prefill timing:', 'prefill GPU ', 'draft GPU ', 'llama.cpp timings','segment ','fetch ') || line.include?('eval time =') || line.match?(/^(first token|decode |speculation +[0-9]|dflash2 +[0-9]|prompt eval \d+ tokens|prompt \d+, first token|\d+ rounds,|\d+ plain decode steps|[\d.]+ ms\/round|prefill +\d+ tokens|\d+ accepted-prefix cases|ordinary scalar step)/) }

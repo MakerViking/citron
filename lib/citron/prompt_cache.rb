@@ -40,7 +40,7 @@ module Citron
     private def release_graph
       @encoder&.detach if @lifetime
       @lifetime&.close
-      @lifetime = @configuration = @target = @drafter = nil
+      @lifetime = @configuration = @target = @drafter = @sampled_window = nil
       @checkpoints = {}
       @media = []
     end
@@ -119,7 +119,9 @@ module Citron
       timings&.finish_prompt
       if @drafter
         @drafter.inject(boundary,1,defer:true)
-        adaptive = DFlash2::AdaptiveWindow.new if sampling.greedy_throughout?
+        # The sampled policy keeps what it learned across requests on the same
+        # graph (it only shapes later rounds, so the output stays exact).
+        adaptive = sampling.greedy_throughout? ? DFlash2::AdaptiveWindow.new : (@sampled_window ||= DFlash2::SampledWindow.new).restart
         DFlash2.decode(@target,@drafter,@vocab,token,limit,@capacity,8,sampling,rng,
                        Random.new(seed ^ 0x85ebca6b),0.35,adaptive,&emit)
       else

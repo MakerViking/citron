@@ -119,10 +119,10 @@ module Citron
       sampling = sampling.for_generation(vocab, ids)
       width = dflash2_width || 8
       confidence = dflash2_confidence || 0.35
-      adaptive = dflash2_adaptive.nil? ? sampling.greedy_throughout? : dflash2_adaptive
+      # Greedy picks the window after drafting, sampling before each draw.
+      adaptive = dflash2_adaptive != false
       raise ArgumentError, '--dflash2-width must be 2, 4 or 8' unless [2,4,8].include?(width)
       raise ArgumentError, '--dflash2-confidence must be between 0 and 1' unless confidence.between?(0,1)
-      raise ArgumentError, 'adaptive verification requires greedy generation' if adaptive && !sampling.greedy_throughout?
       raise ArgumentError, 'DFlash2 needs a prefill batch of at least 8' if draft && prefill_batch && prefill_batch < 8
       available = capacity - ids.size
       raise ArgumentError, "prompt has #{ids.size} tokens but the context holds #{capacity}" if available.negative?
@@ -294,7 +294,7 @@ module Citron
     end
 
     def speculative(model, vocab, ids, limit, draft, sampling, capacity, batch, seed, layout, fill, langfix:, gpu_index:, looped:, width:, confidence:, adaptive:)
-      adaptive = DFlash2::AdaptiveWindow.new if adaptive
+      adaptive = DFlash2.window(sampling) if adaptive
       rng,draft_rng = Random.new(seed),Random.new(seed ^ 0x85ebca6b)
       graph = DraftGraph.new(draft,width,target:model)
       taps = graph.taps
@@ -328,7 +328,8 @@ module Citron
           handle.inject(ids.size-1,1,defer:true)
           anchor = sampling.sample(first_row,rng)
           first = clock
-          rounds,emitted,proposed,accepted,elapsed = DFlash2.decode(v,handle,vocab,anchor,limit,capacity,width,sampling,rng,draft_rng,confidence,adaptive) { |id| yield id }
+          rounds,emitted,proposed,accepted,elapsed,plain_steps,plain_seconds =
+            DFlash2.decode(v,handle,vocab,anchor,limit,capacity,width,sampling,rng,draft_rng,confidence,adaptive) { |id| yield id }
           secs = clock-first
           if times
             times.sort_by { |_,ms| -ms }.each { |name,ms| warn "prefill GPU %d tokens %-28s %.3f ms" % [timed_tokens,name,ms] }
@@ -340,7 +341,11 @@ module Citron
             [ids.size,first-start,ids.size/(first-start),emitted,[emitted-1,0].max/secs]
           if rounds>0
             warn "adaptive window: #{adaptive.shortened} shorter, #{adaptive.lengthened} longer than confidence cutoff" if adaptive
-            warn "%d rounds, %d/%d accepted, %.3f emitted tokens/round" % [rounds,accepted,proposed,(emitted-1).to_f/rounds]
+            if plain_steps.positive?
+              fallbacks = adaptive.respond_to?(:fallbacks) ? ", #{adaptive.fallbacks} fallback runs" : ''
+              warn "%d plain decode steps, %.3f ms/step%s" % [plain_steps,plain_seconds*1000/plain_steps,fallbacks]
+            end
+            warn "%d rounds, %d/%d accepted, %.3f emitted tokens/round" % [rounds,accepted,proposed,[emitted-1-plain_steps,0].max.to_f/rounds]
             elapsed.each { |name,time| warn "%.3f ms/round %s" % [time*1000/rounds,name] }
           end
         end

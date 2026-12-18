@@ -30,8 +30,7 @@ module Citron
           survival = expected = 1.0
           rates = [1.0 / cost(0)]
           confidences.each_with_index do |p,i|
-            bin = bucket(p)
-            survival *= (@hits[bin]+6*p)/(@seen[bin]+6)
+            survival *= acceptance(p)
             expected += survival
             rates << expected / cost(i+1)
           end
@@ -59,14 +58,146 @@ module Citron
         end
       end
 
+      # Greedy rounds always verify (the sampled policy may switch to plain steps).
+      def plain? = false
+
       private
 
       def bucket(p) = [(p*8).to_i,7].min
       def cost(n) = @cost[n] || @unit*@relative_cost.fetch(n)
+
+      # Learned chance that a reached row of this confidence is accepted; the
+      # prior counts the confidence itself as six observations.
+      def acceptance(p)
+        bin = bucket(p)
+        (@hits[bin]+6*p)/(@seen[bin]+6)
+      end
+    end
+
+    # For sampling, decide before each draw whether to draw it.
+    #
+    # Rejection sampling accepts draft x_i with probability min(1, p(x_i)/q_i(x_i))
+    # and is exact only if x_i ~ q_i. Choosing the window after drawing (as
+    # AdaptiveWindow does for greedy drafts, which are argmaxes) would keep x_i
+    # depending on x_i itself, e.g. through the confidence of q_{i+1}, and bias
+    # the output. Here the decision to draw x_i uses only the confidence of q_i
+    # (a function of x_<i), the learned acceptance and costs (functions of past
+    # rounds), and wall-clock time, none of which depend on x_i or later draws.
+    # The window is therefore a stopping time of the draft process: every
+    # verified draft is a fresh draw from its q, each emitted token is
+    # distributed as the target's p given its prefix, and the output follows
+    # plain sampling. The plain-decode fallback is chosen before a round from
+    # past rounds only and samples the target directly, so it is exact too.
+    # The learned timings make the text for a fixed seed vary between runs;
+    # --no-dflash2-adaptive keeps the reproducible cutoff rule.
+    class SampledWindow < AdaptiveWindow
+      # One decode step relative to a width-one round (drafting plus one
+      # verified row) on the 6900 XT: 6.97 ms against 9.7 ms. Measured plain
+      # steps replace it.
+      PLAIN_RELATIVE_COST = 0.72
+      WARMUP = 12
+      # Plain fallback: compare the drafting rate (an EMA over rounds) with the
+      # plain rate after FALLBACK_ROUNDS rounds; switch for a run of plain steps
+      # that doubles while probes keep losing, and probe PROBE rounds after each.
+      FALLBACK_ROUNDS = 24
+      RATE_ALPHA = 0.05
+      MARGIN = 0.92
+      PROBE = 16
+      MIN_PLAIN = 16
+      MAX_PLAIN = 256
+      attr_reader :fallbacks
+
+      def initialize(*)
+        super
+        @selected = []
+        @plain_left = @probe_left = @fallbacks = 0
+        @backoff = MIN_PLAIN
+      end
+
+      # A new request keeps the learned acceptance and costs but measures
+      # drafting again before any plain run.
+      def restart
+        @plain_left = 0
+        @backoff = MIN_PLAIN
+        @probe_left = PROBE if @draft_tokens
+        self
+      end
+
+      def start_round
+        @selected = []
+        @expected = @survival = 1.0
+        @below = false
+      end
+
+      # Called before drawing the next proposal, with the confidence of its q
+      # and the number of rows still available (including this one). Draw it
+      # if verifying it, possibly with later rows, raises the round's expected
+      # tokens per second; later rows are assumed as likely as this one.
+      def draw?(confidence,cutoff,remaining)
+        baseline = confidence >= cutoff
+        a = acceptance(confidence)
+        draw = if @rounds < WARMUP
+                 baseline
+               else
+                 k = @selected.size
+                 now = @expected/cost(k)
+                 term,gain = @survival,0.0
+                 (1..remaining).any? do |m|
+                   term *= a
+                   gain += term
+                   (@expected+gain)/cost(k+m) > now
+                 end
+               end
+        if draw
+          @lengthened += 1 if !baseline && !@below
+          @selected << confidence
+          @survival *= a
+          @expected += @survival
+        elsif baseline && !@below
+          @shortened += 1
+        end
+        @below ||= !baseline
+        draw
+      end
+
+      def observe(accepted,seconds)
+        @draft_tokens = ema(@draft_tokens,accepted+1)
+        @draft_seconds = ema(@draft_seconds,seconds)
+        @probe_left -= 1 if @probe_left.positive?
+        super
+      end
+
+      # Called once before each round: true runs a plain decode step instead.
+      def plain?
+        if @plain_left.positive?
+          @plain_left -= 1
+          return true
+        end
+        return false if @rounds < FALLBACK_ROUNDS || @probe_left.positive?
+        plain = @plain || @unit*PLAIN_RELATIVE_COST
+        if @draft_tokens/@draft_seconds >= MARGIN/plain
+          @backoff = MIN_PLAIN
+          return false
+        end
+        @fallbacks += 1
+        @plain_left = @backoff-1
+        @backoff = [@backoff*2,MAX_PLAIN].min
+        @probe_left = PROBE
+        true
+      end
+
+      def observe_plain(seconds)
+        @plain = @plain ? 0.9*@plain+0.1*seconds : seconds
+      end
+
+      private
+
+      def ema(old,value) = old ? (1-RATE_ALPHA)*old+RATE_ALPHA*value : value
     end
 
     def self.decode(v, handle, vocab, anchor, limit, capacity, width, sampling, rng, draft_rng, confidence, adaptive)
-      rounds = emitted = proposed = accepted = 0
+      rounds = emitted = proposed = accepted = plain_steps = 0
+      plain_seconds = 0.0
       elapsed = Hash.new(0.0)
       emit = lambda do |id|
         break false if Vocab.eog?(vocab,id)
@@ -78,10 +209,18 @@ module Citron
       while live
         sampling = sampling.after_token(anchor)
         pos = v.position
-        if pos+width>capacity
+        # Near capacity, or when the sampled policy decides from past rounds
+        # that drafting does not pay, sample the target with a decode step.
+        fallback = pos+width<=capacity && adaptive&.plain?
+        if pos+width>capacity || fallback
+          t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
           handle.flush_injection
           anchor = sampling.sample(v.step(anchor),rng)
           handle.inject(pos,1)
+          seconds = Process.clock_gettime(Process::CLOCK_MONOTONIC)-t
+          adaptive.observe_plain(seconds) if fallback
+          plain_steps += 1
+          plain_seconds += seconds
           live = emit.call(anchor)
           next
         end
@@ -106,13 +245,16 @@ module Citron
         anchor = next_id
         live=emit.call(anchor) if live
       end
-      [rounds,emitted,proposed,accepted,elapsed]
+      [rounds,emitted,proposed,accepted,elapsed,plain_steps,plain_seconds]
     end
 
     def self.propose(handle,pos,anchor,width,sampling,rng,min_confidence,adaptive=nil)
       raw = handle.lattice(pos,anchor)
       predecessor = 0
       proposals = []
+      # The sampled policy decides before each draw; greedy picks afterwards.
+      sampled = adaptive.is_a?(SampledWindow)
+      adaptive.start_round if sampled
       confidences = [] if adaptive
       (width-1).times do |i|
         ids = raw.byteslice(i*1088,64).unpack('e16').map(&:to_i)
@@ -124,16 +266,25 @@ module Citron
         q = Sampling.distribution(ids,logits,temp)
         if adaptive || min_confidence.positive?
           confidence = temp.zero? ? Sampling.distribution(ids,logits,1.0).values.max : q.values.max
-          break if !adaptive && confidence < min_confidence
-          confidences << confidence if adaptive
+          if sampled
+            break unless adaptive.draw?(confidence,min_confidence,width-1-i)
+          else
+            break if !adaptive && confidence < min_confidence
+            confidences << confidence if adaptive
+          end
         end
         id = Sampling.draw(q,rng)
         predecessor = ids.index(id)
         proposals << [id,q]
         sampling = sampling.after_token(id)
       end
-      adaptive ? proposals.first(adaptive.choose(confidences,min_confidence)) : proposals
+      return proposals if sampled || !adaptive
+      proposals.first(adaptive.choose(confidences,min_confidence))
     end
+
+    # The verification policy for --dflash2-adaptive: greedy generation picks
+    # the window after drafting, any sampled phase needs the pre-draw rule.
+    def self.window(sampling) = sampling.greedy_throughout? ? AdaptiveWindow.new : SampledWindow.new
 
     # Return accepted draft tokens plus one correction (or bonus) drawn from
     # the target. On rejection only the positive residual p-q carries mass.

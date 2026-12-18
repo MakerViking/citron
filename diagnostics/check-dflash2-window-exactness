@@ -1,0 +1,71 @@
+#!/usr/bin/env ruby
+# Monte Carlo exactness check of the real sampled policy,
+# DFlash2::SampledWindow (CPU only, no GPU). Uses the harness in
+# test/dflash2_exactness_support.rb over its three worlds plus adversarial
+# ones (very peaked drafter, drafter disjoint from the target, top-k 1 and 2,
+# a huge presence penalty, sampled thinking into greedy or sampled answers).
+#   e window ...          SampledWindow through the real propose, plain? before
+#                         each round, synthetic round costs (RDNA2 or 7900 XTX
+#                         table, token-dependent timing, cheap plain steps)
+#   e decode ...          the real DFlash2.decode loop with SampledWindow and
+#                         its plain fallback, timed by a virtual clock
+#   c post-draw window    SampledWindow's rule applied after the draws to the
+#                         next row's confidence (a mutant); must FAIL except in
+#                         worlds listed in DFlash2Exactness::BLIND
+#   c lookahead           negative control, must FAIL (same exceptions)
+#
+#   diagnostics/check-dflash2-window-exactness [--samples 50000] [--seed 1]
+#     [--world NAME]... [--only SUBSTRING]... [--alpha 1e-3] [--power 1e-4]
+require 'optparse'
+require_relative '../test/dflash2_exactness_support'
+
+E = Citron::DFlash2Exactness
+options = {samples: 50_000, seed: 1, worlds: [], only: [], alpha: 1e-3, power: 1e-4}
+OptionParser.new do |o|
+  o.on('--samples N', Integer) { |v| options[:samples] = v }
+  o.on('--seed N', Integer) { |v| options[:seed] = v }
+  o.on('--world NAME') { |v| options[:worlds] << v }
+  o.on('--only SUBSTRING') { |v| options[:only] << v }
+  o.on('--alpha P', Float) { |v| options[:alpha] = v }
+  o.on('--power P', Float) { |v| options[:power] = v }
+end.parse!
+
+worlds = E.worlds.merge(E.adversarial_worlds)
+worlds = worlds.slice(*options[:worlds]) unless options[:worlds].empty?
+clock = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
+failures = []
+started = clock.()
+worlds.each do |name, (world, n)|
+  law = world.exact(n)
+  s = world.sampling
+  puts "world #{name}: T=#{s.temperature} top-p #{s.top_p} top-k #{s.top_k} presence #{s.presence_penalty}, " \
+       "first #{n} tokens, #{law.size} cells, #{options[:samples]} samples, seed #{options[:seed]}"
+  E.window_variants.each do |label, (expect, build)|
+    next unless options[:only].empty? || options[:only].any? { |o| label.include?(o) }
+    expect = :info if expect == :biased && E::BLIND.fetch(label, []).include?(name)
+    t = clock.()
+    runner = build.(world)
+    r = E.check(world, runner, samples: options[:samples], n: n, seed: options[:seed], law: law)
+    st = r[:stats]
+    rounds = [st[:rounds], 1].max
+    verdict = case expect
+              when :exact then r[:p] >= options[:alpha] ? 'pass' : 'FAIL'
+              when :biased then r[:p] < options[:power] ? 'bias detected' : 'FAIL (bias not detected)'
+              else r[:p] < options[:power] ? 'bias detected' : 'no bias detected'
+              end
+    failures << "#{name}/#{label}" if verdict.start_with?('FAIL')
+    policy = runner.instance_variable_get(:@policy)
+    extra = policy.respond_to?(:fallbacks) ? format(' %d fallbacks, %d shorter %d longer', policy.fallbacks, policy.shortened, policy.lengthened) : ''
+    puts format('  %-30s p=%-9.3g G=%7.1f df=%-4d TV=%.4f max|z|=%4.1f %5.2f drafts/round %4.2f acc, %d rounds, %d plain%s %5.1f s  %s',
+                label, r[:p], r[:g], r[:df], r[:tv], r[:worst_z], st[:proposed].to_f/rounds,
+                st[:accepted].to_f/[st[:proposed], 1].max, st[:rounds], st[:plain], extra, clock.()-t, verdict)
+    $stdout.flush
+  end
+end
+puts format('%.1f s total', clock.()-started)
+if failures.empty?
+  puts 'all checks passed'
+else
+  puts "failed: #{failures.join(', ')}"
+  exit 1
+end

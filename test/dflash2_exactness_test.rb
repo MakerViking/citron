@@ -69,6 +69,33 @@ class DFlash2ExactnessTest < Minitest::Test
     assert_exact E::Runner.new(@world, :pre_draw, policy: E::Erratic.new), 'erratic'
   end
 
+  # The real sampled policy, through the real propose and with plain? asked
+  # before each round, emits the target law; the real DFlash2.decode loop
+  # (virtual clock) reproduces that run draw for draw, fallback included.
+  def test_sampled_window_is_exact_and_matches_decode
+    r = assert_exact(E::Runner.new(@world, :window, policy: E::SW.new(E::COSTS)), 'SampledWindow')
+    assert_operator r[:stats][:proposed], :>, 2*r[:stats][:rounds], 'the window should draft'
+    assert_equal r[:trace], check(E::ClockedDecodeRunner.new(@world))[:trace], 'DFlash2.decode differs from the harness loop'
+    r = assert_exact(E::Runner.new(@world, :window, policy: E::SW.new(E::COSTS), timing: E::TOKEN_TIMING), 'token timing')
+    assert_operator r[:stats][:rounds], :>, 0
+  end
+
+  def test_sampled_window_fallback_is_exact
+    world, n = E.adversarial_worlds.fetch('disjoint')
+    law = world.exact(n)
+    runner = E::Runner.new(world, :window, policy: E::SW.new(E::COSTS))
+    r = E.check(world, runner, samples: 6000, n: n, seed: 2, law: law)
+    assert_operator r[:p], :>=, ALPHA, "fallback: G=#{r[:g].round(1)} df=#{r[:df]} stats=#{r[:stats]}"
+    assert_operator r[:stats][:plain], :>, r[:stats][:rounds], 'the fallback should run plain steps'
+    decode = E.check(world, E::ClockedDecodeRunner.new(world), samples: 6000, n: n, seed: 2, law: law)
+    assert_equal r[:trace], decode[:trace], 'DFlash2.decode fallback differs from the harness loop'
+    world, n = E.worlds.fetch('bragi')
+    border = E::SW.new(E::COSTS).tap { |w| w.observe_plain(E::BORDERLINE_PLAIN) }
+    r = check(E::ClockedDecodeRunner.new(world, policy: border, plain_seconds: E::BORDERLINE_PLAIN, timing: E::TOKEN_TIMING))
+    assert_operator r[:p], :>=, ALPHA, "borderline: G=#{r[:g].round(1)} df=#{r[:df]} stats=#{r[:stats]}"
+    assert_operator border.fallbacks, :>, 5, 'the borderline policy should switch repeatedly'
+  end
+
   def test_policy_from_environment
     skip 'set DFLASH2_POLICY to check a candidate policy' unless ENV['DFLASH2_POLICY']
     require File.expand_path(ENV['DFLASH2_POLICY_REQUIRE']) if ENV['DFLASH2_POLICY_REQUIRE']

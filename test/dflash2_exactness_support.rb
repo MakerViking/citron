@@ -170,8 +170,13 @@ module Citron
 
       # costs: relative round cost table of the simulated card, which sets
       # the synthetic seconds handed to observe.
-      def initialize(world, mode, policy: nil, cutoff: 0.35, proposer: PROPOSERS[:gate], costs: COSTS)
+      # mode :window runs the real DFlash2::SampledWindow as propose's
+      # `adaptive`, asking plain? before each round as DFlash2.decode does.
+      # timing: optional ->(proposals, drafts) { seconds } for drafted rounds.
+      def initialize(world, mode, policy: nil, cutoff: 0.35, proposer: PROPOSERS[:gate], costs: COSTS,
+                     plain_seconds: PLAIN_SECONDS, timing: nil)
         @world, @mode, @policy, @cutoff, @proposer, @costs = world, mode, policy, cutoff, proposer, costs
+        @plain_seconds, @timing = plain_seconds, timing
         @handle = Handle.new(world)
         @stats = Hash.new(0)
       end
@@ -183,9 +188,10 @@ module Citron
         out = []
         while out.size < n
           sampling = sampling.after_token(anchor)
-          if @mode == :plain || (@mode == :pre_draw && @policy.respond_to?(:draft?) && !@policy.draft?)
+          if @mode == :plain || (@mode == :pre_draw && @policy.respond_to?(:draft?) && !@policy.draft?) ||
+             (@mode == :window && @policy.plain?)
             anchor = sampling.sample(@world.row(history), rng)
-            @policy.observe_plain(PLAIN_SECONDS) if @mode == :pre_draw && @policy.respond_to?(:observe_plain)
+            @policy.observe_plain(@plain_seconds) if %i[pre_draw window].include?(@mode) && @policy.respond_to?(:observe_plain)
             history << anchor
             out << anchor
             @stats[:plain] += 1
@@ -195,7 +201,8 @@ module Citron
           drafts = proposals.map(&:first)
           rows = Array.new(proposals.size+1) { |i| @world.row(history+drafts.first(i)) }
           good, anchor, sampling = DFlash2.accept(proposals, rows, sampling, rng)
-          @policy.observe(good, DFlash2Exactness.round_seconds(proposals.size, @costs)) if @policy
+          seconds = @timing ? @timing.(proposals.size, drafts) : DFlash2Exactness.round_seconds(proposals.size, @costs)
+          @policy.observe(good, seconds) if @policy
           step = drafts.first(good)+[anchor]
           history.concat(step)
           out.concat(step)
@@ -213,6 +220,7 @@ module Citron
         when :cutoff then DFlash2.propose(@handle, pos, anchor, WIDTH, sampling, rng, @cutoff)
         when :post_draw then DFlash2.propose(@handle, pos, anchor, WIDTH, sampling, rng, @cutoff, @policy)
         when :pre_draw then @proposer.call(@handle, pos, anchor, sampling, rng, @policy)
+        when :window then DFlash2.propose(@handle, pos, anchor, WIDTH, sampling, rng, @cutoff, @policy)
         else raise ArgumentError, "unknown mode #{@mode}"
         end
       end
@@ -475,6 +483,183 @@ module Citron
       }
       v['d policy'] = [:exact, ->(w) { Runner.new(w, :pre_draw, policy: policy.call, proposer: proposer) }] if policy
       v
+    end
+  end
+end
+
+module Citron
+  # Checks of the real sampled policy (DFlash2::SampledWindow) and adversarial
+  # worlds for it.
+  module DFlash2Exactness
+    SW = DFlash2::SampledWindow
+
+    # DFlash2.decode times rounds and plain steps with CLOCK_MONOTONIC. While
+    # VirtualClock.now is set, that clock reads the virtual time instead, which
+    # the clocked verifier advances by a synthetic cost per forward.
+    module VirtualClock
+      class << self
+        attr_accessor :now
+      end
+
+      def clock_gettime(id, *rest)
+        now = VirtualClock.now
+        now && id == Process::CLOCK_MONOTONIC && rest.empty? ? now : super
+      end
+    end
+    Process.singleton_class.prepend(VirtualClock)
+
+    class ClockedVerifier < Verifier
+      def initialize(world, timing, plain_seconds)
+        super(world)
+        @timing, @plain_seconds = timing, plain_seconds
+      end
+
+      def step(token)
+        VirtualClock.now += @plain_seconds
+        super
+      end
+
+      def verify(block, minimum_keep: 1)
+        VirtualClock.now += @timing.(block.size-1, block.drop(1))
+        super
+      end
+    end
+
+    # The real DFlash2.decode loop (including its plain-step fallback) with
+    # the real SampledWindow, timed by the virtual clock. The policy carries
+    # over between samples like the server's per-graph window.
+    class ClockedDecodeRunner
+      attr_reader :stats, :policy
+
+      def initialize(world, policy: SW.new(COSTS), timing: ->(k, _) { DFlash2Exactness.round_seconds(k) },
+                     plain_seconds: PLAIN_SECONDS, restart: false)
+        @world, @policy, @timing, @plain_seconds, @restart = world, policy, timing, plain_seconds, restart
+        @stats = Hash.new(0)
+        @now = 0.0
+      end
+
+      def sample(n, rng, draft_rng)
+        v = ClockedVerifier.new(@world, @timing, @plain_seconds)
+        out = []
+        @policy.restart if @restart
+        VirtualClock.now = @now
+        rounds, _, proposed, accepted, _, plain, = DFlash2.decode(v, Handle.new(@world), VOCAB, @world.anchor, n+1, 1 << 20, WIDTH,
+                                                                  @world.sampling, rng, draft_rng, 0.35, @policy) { |id| out << id }
+        @stats[:rounds] += rounds
+        @stats[:proposed] += proposed
+        @stats[:accepted] += accepted
+        @stats[:plain] += plain
+        out.drop(1)
+      ensure
+        @now = VirtualClock.now
+        VirtualClock.now = nil
+      end
+    end
+
+    # Negative control built from the real policy: SampledWindow's own draw?
+    # rule, but applied after all draws and fed the confidence of the row
+    # AFTER each draft (which depends on the draft). Exactly the mistake a
+    # post-draw implementation of the policy would make.
+    class PostDrawWindow
+      def initialize(costs = COSTS) = @window = SW.new(costs)
+      def plain? = @window.plain?
+      def observe_plain(seconds) = @window.observe_plain(seconds)
+      def observe(accepted, seconds) = @window.observe(accepted, seconds)
+
+      def choose(confidences, cutoff)
+        @window.start_round
+        n = confidences.size
+        (0...n).take_while { |i| @window.draw?(confidences[i+1] || confidences[i], cutoff, n-i) }.size
+      end
+    end
+
+    # Timing that depends on the drafted token values (e.g. MoE routing), so
+    # the learned state is strongly correlated with past tokens.
+    TOKEN_TIMING = ->(k, drafts) { UNIT_SECONDS*COSTS.fetch(k)*(1+0.6*drafts.count(&:even?)) }
+    # Plain steps far cheaper than a round, so the fallback switches often.
+    CHEAP_PLAIN = 2.0e-3
+    BORDERLINE_PLAIN = 6.0e-3
+    # Worlds where a negative control cannot show bias: the output cannot
+    # depend on the window (every draft is rejected into the full target, or
+    # the target is one-hot), the drafter is confident everywhere so a post-
+    # draw rule sees no signal, or (topk2) the lookahead never drafts.
+    BLIND = {'c post-draw window' => %w[disjoint topk1 peaked],
+             'c lookahead' => %w[disjoint topk1 peaked topk2]}.freeze
+
+    # The target puts its mass on the tokens the drafter never proposes.
+    class DisjointWorld < World
+      def initialize(**kw)
+        super
+        @uncovered = (0...@vocab_size).to_a-@row_ids.first
+      end
+
+      def row(history)
+        @disjoint ||= {}
+        @disjoint[history.last(2)+[history.last(Sampling::HISTORY).uniq.sort]] ||= begin
+          ids, logits = super.unpack('L<e'*@sampling.top_k).each_slice(2).to_a.transpose
+          logits = ids.zip(logits).map { |t, v| @uncovered.include?(t) ? v+12.0 : v }
+          ids.zip(logits).sort_by { |t, v| [-v, t] }.flatten.pack('L<e'*ids.size)
+        end
+      end
+    end
+
+    # Sampled thinking phase that switches at `end_token` to an answer phase.
+    def self.phased(answer, reasoning_temperature, end_token)
+      answer.dup.tap { |s| s.instance_variable_set(:@reasoning_temperature, reasoning_temperature) }
+            .send(:start_thinking, answer, end_token)
+    end
+
+    def self.adversarial_worlds
+      thinking_greedy = phased(Sampling.new(temperature: 0.0, top_p: 0.95, top_k: 20, presence_penalty: 0.0), 1.0, 12)
+      thinking_sampled = phased(Sampling.new(temperature: 0.7, top_p: 0.8, top_k: 20, presence_penalty: 1.5), 1.0, 12)
+      {
+        # Very peaked drafter (confidence near 1 everywhere, long windows).
+        'peaked' => [World.new(name: 'peaked', seed: 21, sampling: Sampling.new(**BRAGI),
+                               draft_noise: 0.4, sharp: 8.0, flat: 6.0, target_scale: 2.0), 5],
+        # Drafter mass disjoint from the target: every draft is rejected.
+        'disjoint' => [DisjointWorld.new(name: 'disjoint', seed: 5,
+                                         sampling: Sampling.new(temperature: 1.5, top_p: 0.95, top_k: 20, presence_penalty: 0.5),
+                                         draft_noise: 0.3, sharp: 3.0, flat: 3.0), 4],
+        # top-k 1: the target is one-hot although the temperature is 0.7.
+        'topk1' => [World.new(name: 'topk1', seed: 9, sampling: Sampling.new(**BRAGI, top_k: 1),
+                              draft_noise: 0.5, sharp: 2.0, flat: 0.5), 6],
+        # top-k 2 with tiny top-p: one token most of the time, two sometimes.
+        'topk2' => [World.new(name: 'topk2', seed: 13, sampling: Sampling.new(temperature: 1.5, top_p: 0.75, top_k: 2, presence_penalty: 0.0),
+                              draft_noise: 0.8, sharp: 1.0, flat: 0.2, target_scale: 1.0), 6],
+        # Huge presence penalty: p changes sharply once a token appears, and
+        # the drafter ignores it.
+        'penalty' => [World.new(name: 'penalty', seed: 17, sampling: Sampling.new(**BRAGI, presence_penalty: 6.0),
+                                draft_noise: 0.3, sharp: 2.0, flat: 0.4, target_scale: 2.0), 5],
+        # Sampled thinking (T=1) that ends at token 12 into a greedy answer:
+        # SampledWindow runs through a temperature-0 phase.
+        'phase-greedy' => [World.new(name: 'phase-greedy', seed: 3, sampling: thinking_greedy,
+                                     draft_noise: 0.4, sharp: 2.0, flat: 0.3, target_scale: 2.5), 4],
+        # Sampled thinking (T=1, top-p .95) into the Bragi answer settings.
+        'phase-sampled' => [World.new(name: 'phase-sampled', seed: 3, sampling: thinking_sampled,
+                                      draft_noise: 0.4, sharp: 2.0, flat: 0.3, target_scale: 2.5), 4]
+      }
+    end
+
+    # Variants of the real policy. :exact must pass, :biased must fail.
+    def self.window_variants
+      {
+        'e window' => [:exact, ->(w) { Runner.new(w, :window, policy: SW.new(COSTS)) }],
+        'e window 7900xtx' => [:exact, ->(w) { Runner.new(w, :window, policy: SW.new(AW::RELATIVE_COST), costs: AW::RELATIVE_COST) }],
+        'e window token-timing' => [:exact, ->(w) { Runner.new(w, :window, policy: SW.new(COSTS), timing: TOKEN_TIMING) }],
+        'e window cheap-plain' => [:exact, ->(w) { Runner.new(w, :window, policy: SW.new(COSTS), plain_seconds: CHEAP_PLAIN) }],
+        # Plain steps measured at about the drafting rate, so the fallback
+        # keeps switching between plain runs and drafting probes.
+        'e window borderline' => [:exact, ->(w) { Runner.new(w, :window, policy: SW.new(COSTS).tap { |p| p.observe_plain(BORDERLINE_PLAIN) },
+                                                              plain_seconds: BORDERLINE_PLAIN, timing: TOKEN_TIMING) }],
+        'e decode window' => [:exact, ->(w) { ClockedDecodeRunner.new(w) }],
+        'e decode borderline' => [:exact, ->(w) { ClockedDecodeRunner.new(w, policy: SW.new(COSTS).tap { |p| p.observe_plain(BORDERLINE_PLAIN) },
+                                                                            plain_seconds: BORDERLINE_PLAIN, timing: TOKEN_TIMING) }],
+        'e decode cheap-plain restart' => [:exact, ->(w) { ClockedDecodeRunner.new(w, plain_seconds: CHEAP_PLAIN, timing: TOKEN_TIMING, restart: true) }],
+        'c post-draw window' => [:biased, ->(w) { Runner.new(w, :post_draw, policy: PostDrawWindow.new) }],
+        'c post-draw window 7900xtx' => [:info, ->(w) { Runner.new(w, :post_draw, policy: PostDrawWindow.new(AW::RELATIVE_COST), costs: AW::RELATIVE_COST) }],
+        'c lookahead' => [:biased, ->(w) { Runner.new(w, :post_draw, policy: Lookahead.new) }],
+        'b cutoff' => [:exact, ->(w) { Runner.new(w, :cutoff) }]
+      }
     end
   end
 end

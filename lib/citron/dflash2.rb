@@ -211,7 +211,8 @@ module Citron
         pos = v.position
         # Near capacity, or when the sampled policy decides from past rounds
         # that drafting does not pay, sample the target with a decode step.
-        fallback = pos+width<=capacity && adaptive&.plain?
+        # adaptive is false with --no-dflash2-adaptive, so no safe navigation.
+        fallback = pos+width<=capacity && adaptive && adaptive.plain?
         if pos+width>capacity || fallback
           t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
           handle.flush_injection

@@ -192,6 +192,36 @@ class DFlash2WindowTest < Minitest::Test
     refute window.plain?
   end
 
+  class Verifier
+    attr_reader :position
+    def initialize(row) = (@row, @position = row, 10)
+    def step(_) = (@position += 1; @row)
+    def verify(block, minimum_keep:) = [@row]*block.size
+    def commit(n, defer:) = @position += n
+  end
+
+  def decode_tokens(adaptive, capacity)
+    handle = lattice(8)
+    handle.define_singleton_method(:flush_injection) { }
+    handle.define_singleton_method(:inject) { |*, **| }
+    out = []
+    Citron::Vocab.stub(:eog?, false) do
+      Citron::DFlash2.decode(Verifier.new(uniform_row), handle, nil, 0, 24, capacity, 8, @sampling,
+                             Random.new(5), Random.new(6), 0.35, adaptive) { |id| out << id }
+    end
+    out
+  end
+
+  # --no-dflash2-adaptive passes false: the cutoff rule, with no policy object,
+  # on both the drafting and the near-capacity paths.
+  def test_decode_without_a_policy
+    [1000, 30].each do |capacity|
+      expected = decode_tokens(nil, capacity)
+      assert_equal 24, expected.size
+      assert_equal expected, decode_tokens(false, capacity)
+    end
+  end
+
   def test_greedy_window_never_falls_back
     refute Citron::DFlash2::AdaptiveWindow.new(COST).plain?
   end

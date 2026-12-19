@@ -300,9 +300,10 @@ module Citron
       dispatch(pipe,[rows/4,batch/tile],input,@qx,out,cols,weights,gate ? @weights.fetch(gate) : 0,0,0,0,rows,join:join,op:op)
     end
 
-    # The norm also prepares its output (@qx) for the next projection.
+    # The norm also prepares its output (@qx) for the next projection. Each
+    # of a row's 16 workgroups writes 128 channels.
     def norm(x,out,weight,batch)
-      dispatch(0,[1,batch],0,x,out,2048,@weights.fetch(weight),1,0,0,0,0,@qx)
+      dispatch(0,[16,batch],0,x,out,2048,@weights.fetch(weight),1,0,0,0,0,@qx)
     end
 
     # A block records the query projection, which reads the same prepared

@@ -20,7 +20,8 @@
 # Usage: check-temporary-aliasing MODEL.gguf [BATCHES] [CONTEXT] [PROMPT_TOKENS] [GRAPHS]
 #   BATCHES:       comma-separated (default 64,256,512,768,1024)
 #   PROMPT_TOKENS: comma-separated prompt lengths that select the tail
-#                  widths (default 2,136: tails of 2, 8, 32 and 128 rows)
+#                  widths (default 2,136: tails of 2, 8, 32 and 128 rows);
+#                  any: the server's fixed set of tails for every remainder
 #   GRAPHS:        completion, verifier or both (default both)
 require_relative '../lib/citron/generation'
 
@@ -28,7 +29,7 @@ abort "usage: #{$0} MODEL.gguf [BATCHES] [CONTEXT] [PROMPT_TOKENS] [GRAPHS]" unl
 path = ARGV[0]
 batches = (ARGV[1] || '64,256,512,768,1024').split(',').map { |b| Integer(b) }
 capacity = Integer(ARGV[2] || 8192)
-prompt_tokens = (ARGV[3] || '2,136').split(',').map { |t| Integer(t) }
+prompt_tokens = (ARGV[3] || '2,136').split(',').map { |t| t == 'any' ? :any : Integer(t) }
 kinds = { 'completion' => %w[completion], 'verifier' => %w[verifier], 'both' => %w[completion verifier] }.fetch(ARGV[4] || 'both')
 
 module Citron

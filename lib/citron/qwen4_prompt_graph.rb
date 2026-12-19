@@ -83,10 +83,26 @@ module Citron
 
     # Record a full-size matrix schedule for the aligned part of a known
     # remainder. The final short schedule consumes real tokens only.
+    # tokens == :any records a fixed set for prompts of every length (the
+    # server): each multiple of 128 up to 896 and of 1024 below the batch, 32,
+    # and the powers of two below 32, so how a prompt is split never depends
+    # on which request built the graph.
     def self.tail_modes(batch, tokens=nil)
+      return any_tail_modes(batch) if tokens == :any
       bulk = tokens ? (tokens%batch)/128*128 : (batch >= 1024 ? 512 : 0)
       short = tokens ? tokens%batch%32 : 0
       [[bulk,20],[32,14],[short,21]].select { |width,_| width>1 && width<batch }
+    end
+
+    # Modes 25 and up are free in every graph (EXTRA_COMMANDS in src/compute.c).
+    ANY_TAIL_MODES = [20,21,*25..41].freeze
+
+    def self.any_tail_modes(batch)
+      bulk = ((1..7).map { |k| 128*k } + (1..7).map { |k| 1024*k }).select { |width| width < batch }
+      widths = (bulk + [16,8,4,2]).select { |width| width < batch }.sort.reverse
+      raise ArgumentError, "no tail modes for batch #{batch}" if widths.size >= ANY_TAIL_MODES.size
+      modes = ANY_TAIL_MODES.each
+      widths.map { |width| [width, modes.next] }.insert(widths.count { |w| w > 32 }, *([[32,14]] if batch > 32))
     end
 
     def initialize(model,layers,capacity,batch:,prompt_tokens:nil,adapter:nil,pass:0,**options)

@@ -31,6 +31,7 @@ module Citron
       @session_limit, @budget = sessions, ram_mib*1024**2
       @parked = []
       @checkpoints = {}
+      @sampled_windows = {}
       @media = []
       @model, @vocab, @capacity, @draft, @gpu_index = model, vocab, capacity, draft, gpu_index
     end
@@ -43,7 +44,8 @@ module Citron
     private def release_graph
       @encoder&.detach if @lifetime
       @lifetime&.close
-      @lifetime = @configuration = @target = @drafter = @sampled_window = nil
+      @lifetime = @target = @drafter = nil
+      @sampled_windows = {}
       @checkpoints = {}
       @media = []
     end
@@ -56,7 +58,7 @@ module Citron
     # use the layout the last prefill adopted.
     def generate(ids, limit, sampling:, seed:, reuse:, key: nil, timings: nil, media: [], embed: nil, &emit)
       sampling = sampling.for_generation(@vocab, ids)
-      bind(sampling,ids.size-1)
+      bind(sampling)
       boundary = ids.size - 1
       media = with_backends(media)
       position = select_session(key,ids,media,boundary,reuse)
@@ -122,10 +124,12 @@ module Citron
       timings&.finish_prompt
       if @drafter
         @drafter.inject(boundary,1,defer:true)
-        # The sampled policy keeps what it learned across requests on the same
-        # graph (it only shapes later rounds, so the output stays exact).
+        # The sampled policy keeps what it learned across requests with the
+        # same output head (it only shapes later rounds, so the output stays
+        # exact).
         adaptive = if sampling.greedy_throughout? then DFlash2::AdaptiveWindow.new
-                   elsif @use_sampled_window then (@sampled_window ||= DFlash2::SampledWindow.new).restart
+                   elsif @use_sampled_window
+                     (@sampled_windows[Qwen4Verifier.head_key(sampling.top_k,sampling)] ||= DFlash2::SampledWindow.new).restart
                    end
         DFlash2.decode(@target,@drafter,@vocab,token,limit,@capacity,8,sampling,rng,
                        Random.new(seed ^ 0x85ebca6b),0.35,adaptive,&emit)
@@ -145,19 +149,20 @@ module Citron
 
     private
 
-    def bind(sampling,prompt_tokens)
-      # Record the long-prompt schedules once; the same graphs accept short tails.
-      batch = Qwen4.prefill_batch(@capacity, model: @model, capacity: @capacity, verifier: !!@draft, looped: @looped)
+    # The graphs are built once. Each request selects the output head for its
+    # sampling configuration, which leaves the target's sequence in place.
+    def bind(sampling)
       candidates = sampling.greedy_throughout? ? 1 : sampling.top_k
-      key = [batch,candidates,sampling.presence_penalty,sampling.repetition_penalty]
-      return if key == @configuration
-      park(@session_limit) if @target
-      release_graph
+      return @target.select_head(candidates,sampling) if @target
+      # Record the long-prompt schedules once, with tails for every remainder
+      # (prompt_tokens: :any): a prompt is split the same way whichever
+      # request built the graphs.
+      batch = Qwen4.prefill_batch(@capacity, model: @model, capacity: @capacity, verifier: !!@draft, looped: @looped)
       @lifetime = Compute::Lifetime.new
       draft = DraftGraph.new(@draft,8,target:@model) if @draft
       Qwen4Verifier.open(@model,@capacity,gpu_index:@gpu_index,langfix:@langfix,candidates:candidates,sampling:sampling,
                          taps:draft ? draft.taps : [],batch:batch,ordinary:!draft,looped:@looped,device_features:true,
-                         lifetime:@lifetime,prompt_tokens:prompt_tokens) do |target|
+                         lifetime:@lifetime,prompt_tokens: :any) do |target|
         @target = target
         draft&.run(buffers:target.draft_buffers,lifetime:@lifetime) { |handle| @drafter = handle }
       end
@@ -165,7 +170,6 @@ module Citron
         parent, bytes = @target.workspace
         @encoder.attach(parent: parent, workspace_bytes: bytes, lifetime: @lifetime, idle: @target.method(:idle?))
       end
-      @configuration = key
     end
 
     # The GPU and CPU encoders agree only within tolerance, so an image's

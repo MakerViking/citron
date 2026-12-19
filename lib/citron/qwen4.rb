@@ -71,6 +71,7 @@ module Citron
       @keep_checkpoints = checkpoints
       @select_scratch = []
       @row_units = []
+      @decode_moves = []
       super(*args, batch: batch, **kwargs)
       # Placement already built and marked the decode sequence when it packed
       # temporaries, before their addresses could coincide.
@@ -561,6 +562,7 @@ module Citron
     def attention(x)
       start = @dispatches.size
       output = super
+      overlap_attention_inputs(@dispatches[start..])
       i = @dispatches.index.with_index { |op,k| k >= start && op[0] == 1 }
       tile_op, merge_op = @dispatches[i,2] if i
       if tile_op && sparse_tiles?(tile_op[2])
@@ -572,6 +574,56 @@ module Citron
         end
       end
       output
+    end
+
+    # Decode runs the attention inputs in three barrier phases instead of
+    # eleven: the Q/K/V and indexer projections; the RoPE norms, the value
+    # cache write and the indexer key ring; the key cache write next to the
+    # pool scores. No op reads another op's output within its phase.
+    def overlap_attention_inputs(ops)
+      generic = ->(op, code) { op[0] == 0 && op[2][0] == code }
+      ropes = ops.select { |op| generic.(op,5) }
+      caches = ops.select { |op| generic.(op,41) }
+      ring = ops.find { |op| generic.(op,29) }
+      return unless ropes.size == 3 && caches.size == 2 && ring
+      i = ops.index { |op| op.equal?(ropes.first) }
+      q, k, v = ops[i-3,3]
+      indexer = ops[i+4,2]
+      return unless ops[i,4] == [*ropes.first(2),*caches] && ops[i+6,2] == [ropes.last,ring]
+      unjoined = [ropes[0],ropes[1],caches[1],ropes[2],caches[0]]
+      decode_move(q, [q,k,v,*indexer,ropes[0],ropes[1],caches[1],ropes[2],ring,caches[0]], unjoined, scope: :both)
+    end
+
+    # Verification rows run the attention inputs in decode's phases. With the
+    # FFN split they keep the generic order, where these ops read each other.
+    prepend(Module.new do
+      private def prompt_op(kernel, groups, args, first, count)
+        start = @prompt_dispatches.size
+        super
+        return unless verify_rows? && !@split_ffn && kernel.zero?
+        @unjoined_rows ||= decode_moves(rows: true).flat_map { |_,_,unjoined,_| unjoined }.to_h { |op| [op[2].object_id,true] }
+        @prompt_dispatches[start..].each { |op| op[4] = :independent } if @unjoined_rows[args.object_id]
+      end
+    end)
+
+    # In decode and/or verification rows (scope :decode, :rows or :both),
+    # `list` (the anchor and later ops) replaces the anchor and the unjoined
+    # ops run without a barrier of their own.
+    def decode_move(anchor, list, unjoined = [], scope: :decode)
+      @decode_moves << [anchor, list, unjoined, scope]
+    end
+
+    def decode_moves(rows: false) = @decode_moves.select { |*,scope| scope == :both || scope == (rows ? :rows : :decode) }
+
+    def decode_order(ops, rows: false)
+      moves = decode_moves(rows: rows)
+      return ops if moves.empty?
+      moved = moves.flat_map { |anchor,list,_| list.reject { |op| op.equal?(anchor) } }.to_h { |op| [op.object_id,true] }
+      moves = moves.to_h { |anchor,list,_| [anchor.object_id,list] }
+      ops.each_with_object([]) do |op,result|
+        next if moved[op.object_id]
+        result.concat(moves.fetch(op.object_id) { [op] })
+      end
     end
 
     # Consecutive projections of the same input (attention Q/K/V, the
@@ -614,11 +666,12 @@ module Citron
 
     # Row units also define decode arithmetic shared with verification,
     # so they apply even when the FFN stays split for diagnostics.
-    def scalar_operations = @split_ffn ? apply_row_units(@dispatches, 1) : short_operations(scalar: true)
+    def scalar_operations = @split_ffn ? apply_row_units(decode_order(@dispatches), 1) : short_operations(scalar: true)
 
     def decode_sequence
       ops = scalar_operations
       mark_independent_projections(ops) { |op| [op[0],op[2]] }
+      decode_moves.each { |_,_,unjoined,_| unjoined.each { |op| op[3] = :independent } }
       ops
     end
 
@@ -1037,8 +1090,8 @@ module Citron
     def verify_rows? = @saving_prefix && @batch.between?(2,8)
 
     def short_operations(scalar: false)
-      return apply_row_units(@dispatches, 1) if scalar
-      return apply_row_units(@dispatches, @batch) if verify_rows?
+      return apply_row_units(decode_order(@dispatches), 1) if scalar
+      return apply_row_units(decode_order(@dispatches, rows: true), @batch) if verify_rows?
       # Short prefill tails: FFN units, and the stream normalization with
       # sixteen tiles per stream.
       apply_row_units(@dispatches, @batch, tails: true).each_with_object([]) do |op,result|
@@ -1098,7 +1151,11 @@ module Citron
       width, kh, vh = %w[state_size group_count time_step_rank].map { |k| meta("ssm.#{k}") }
       channels = width * (2*kh+vh)
       qkvz = matrix('attn_qkv_gate', x)
+      qkvz_op = @dispatches.last
       beta_alpha = matrix('ssm_beta_alpha', x)
+      short = @dispatches[-2].equal?(qkvz_op) ? [@dispatches.last] : []
+      # The short beta/alpha projection starts first so as not to trail the long one.
+      decode_move(qkvz_op, [*short,qkvz_op], scope: :rows) unless short.empty?
       conv = alloc(channels)
       filter, history = weight('ssm_conv1d.weight').first, state(channels*3)
       record(0, (channels+63)/64, 1, qkvz, filter, history, conv, channels)
@@ -1109,17 +1166,22 @@ module Citron
       record(0, width*vh, 2, conv, alpha, beta_alpha, dt_bias, ssm_a, delta_state, core, 0, 0, width, kh, @eps)
       delta_op = @dispatches.last
       if width == 128
-        # Convolution and recurrent update. Decode: the generic convolution
-        # and qwen4_delta_scalar. Verification rows: qwen4_delta_input
+        # Convolution and recurrent update. Decode: the QKV/gate projection
+        # convolves in its epilogue (op 1's arithmetic), then
+        # qwen4_delta_scalar. Verification rows: qwen4_delta_input
         # (convolution, coefficients and history snapshots) and
         # qwen4_verify_delta, which leaves the state unchanged. Both keep
         # their per-row inputs, from which commit applies the accepted rows.
         eps = @eps
         inputs, coefficients = recurrent_inputs(SELECT_ROWS*channels), recurrent_inputs(SELECT_ROWS*4*vh)
         recurrent_commit(inputs, coefficients, delta_state, kh, vh) if inputs
+        convolve = conv_projection(qkvz_op, filter, history, conv, channels, short)
+        output_gate = nil
         row_unit(conv_op, delta_op) do |stride, rows|
           if rows == 1
-            [[0, conv_op[1], conv_op[2]], [prompt_kernel('qwen4_delta_scalar'), delta_op[1]/16, delta_op[2]]]
+            params = delta_op[2].dup
+            params[8], params[9], params[13], params[14], params[15] = output_gate if output_gate
+            [*([[0, conv_op[1], conv_op[2]]] unless convolve), [prompt_kernel('qwen4_delta_scalar'), vh, params]]
           else
             conv_saved = prefix_state(history)
             input = [qkvz,filter,history,inputs,conv_saved,rows,alpha,beta_alpha,dt_bias,ssm_a,coefficients,
@@ -1138,8 +1200,11 @@ module Citron
       norm_op, _, pack_op = @dispatches[start,3]
       if width == 128 && pack_op[0] == 2 && pack_op[2][0] == gated
         # Head RMS norm, sigmoid gate and Q8 packing (qwen4_ssm_gate_q8).
+        # Decode: qwen4_delta_scalar's epilogue.
         norm_weight, eps, qx = norm_op[2][2], norm_op[2][5], pack_op[2][5]
-        row_unit(norm_op, pack_op) do |stride|
+        output_gate = [norm_weight, gate, gated, qx, eps]
+        row_unit(norm_op, pack_op) do |stride, rows|
+          next [] if rows == 1
           params = [core,norm_weight,gate,gated,qx,eps,*[core,gate,gated,qx].map(&stride),128]
           [[prompt_kernel('qwen4_ssm_gate_q8'),vh,params]]
         end
@@ -1149,6 +1214,18 @@ module Citron
         @recurrent_gated[gated] = true
       end
       output
+    end
+
+    CONV_EPILOGUE = 4096 # specialization bit in tile_matvec
+    def conv_projection(op, filter, history, conv, channels, first = [])
+      formats = @variants.key(op[0])
+      return unless formats && (formats.first & ~255) == 0
+      # Kernel ids of variants precede those of prompt kernels.
+      raise 'projection variant after prompt kernels' unless @prompt_kernels.empty?
+      kernel = @variants[[formats.first|CONV_EPILOGUE,formats.last]] ||= KERNELS.size + @variants.size
+      params = op[2].dup
+      params[10], params[11], params[12], params[14] = filter, history, conv, channels
+      decode_move(op, [*first,[kernel, op[1], params]])
     end
 
     def ple(x)

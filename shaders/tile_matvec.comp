@@ -54,6 +54,15 @@ void main() {
         first+=expert_id*p.first_stride;
         second+=expert_id*p.second_stride;
     }
+    // The convolution's filter and history loads overlap the dot products.
+    vec4 conv_filter;
+    vec3 conv_history;
+    bool convolve=(first_format&4096u)!=0 && row<p.used;
+    if(convolve) {
+        uint hist=p.first_stride+row*3, filter_at=p.ids+row*4;
+        conv_filter=uintBitsToFloat(uvec4(w[filter_at],w[filter_at+1],w[filter_at+2],w[filter_at+3]));
+        conv_history=uintBitsToFloat(uvec3(w[hist],w[hist+1],w[hist+2]));
+    }
     uint blocks=p.cols/32;
     vec2 sum[TOKEN_TILE];
     [[unroll]] for(uint t=0;t<TOKEN_TILE;t++) sum[t]=vec2(0);
@@ -115,6 +124,17 @@ void main() {
                 v+=uintBitsToFloat(w[p.first_stride+18*output_row+cls]);
             }
             w[p.outvec+output_row*p.rows+row]=floatBitsToUint(v);
+            // Decode's recurrent QKV/gate projection also runs the causal
+            // convolution of its first p.used rows, as decode op 1 does:
+            // filter p.ids, three-sample history p.first_stride, output
+            // p.second_stride.
+            if(convolve) {
+                uint hist=p.first_stride+row*3;
+                float val=v*conv_filter[3];
+                for(uint j=0;j<3;++j) val+=conv_history[j]*conv_filter[j];
+                w[hist]=floatBitsToUint(conv_history[1]); w[hist+1]=floatBitsToUint(conv_history[2]); w[hist+2]=floatBitsToUint(v);
+                w[p.second_stride+row]=floatBitsToUint(val*(1.0/(1.0+exp(-val))));
+            }
         }
     }
 }

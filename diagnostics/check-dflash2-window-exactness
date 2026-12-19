@@ -9,6 +9,8 @@
 #                         table, token-dependent timing, cheap plain steps)
 #   e decode ...          the real DFlash2.decode loop with SampledWindow and
 #                         its plain fallback, timed by a virtual clock
+#   e decode ... lookup   the same with prompt lookup rounds (LookupWindow, or
+#                         copying every match), also under the fixed cutoff
 #   c post-draw window    SampledWindow's rule applied after the draws to the
 #                         next row's confidence (a mutant); must FAIL except in
 #                         worlds listed in DFlash2Exactness::BLIND

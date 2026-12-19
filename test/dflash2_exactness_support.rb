@@ -229,22 +229,29 @@ module Citron
     # The real DFlash2.decode loop over the fake verifier and drafter, with
     # the fixed cutoff or whatever object decode accepts as `adaptive` (it
     # times rounds with the wall clock, so such runs are not reproducible).
+    # lookup: optional ->(prompt) { a fresh DFlash2::LookupWindow } per sample.
     class DecodeRunner
       attr_reader :stats
 
-      def initialize(world, confidence: 0.35, adaptive: nil)
-        @world, @confidence, @adaptive = world, confidence, adaptive
+      def initialize(world, confidence: 0.35, adaptive: nil, lookup: nil)
+        @world, @confidence, @adaptive, @lookup = world, confidence, adaptive, lookup
         @stats = Hash.new(0)
       end
 
       def sample(n, rng, draft_rng)
         v = Verifier.new(@world)
         out = []
+        lookup = @lookup&.call(@world.prompt)
         rounds, _, proposed, accepted, = DFlash2.decode(v, Handle.new(@world), VOCAB, @world.anchor, n+1, 1 << 20, WIDTH,
-                                                        @world.sampling, rng, draft_rng, @confidence, @adaptive) { |id| out << id }
+                                                        @world.sampling, rng, draft_rng, @confidence, @adaptive,
+                                                        lookup: lookup) { |id| out << id }
         @stats[:rounds] += rounds
         @stats[:proposed] += proposed
         @stats[:accepted] += accepted
+        if lookup
+          @stats[:lookup_rounds] += lookup.rounds
+          @stats[:lookup_accepted] += lookup.accepted
+        end
         out.drop(1)
       end
     end
@@ -532,8 +539,8 @@ module Citron
       attr_reader :stats, :policy
 
       def initialize(world, policy: SW.new(COSTS), timing: ->(k, _) { DFlash2Exactness.round_seconds(k) },
-                     plain_seconds: PLAIN_SECONDS, restart: false)
-        @world, @policy, @timing, @plain_seconds, @restart = world, policy, timing, plain_seconds, restart
+                     plain_seconds: PLAIN_SECONDS, restart: false, lookup: nil)
+        @world, @policy, @timing, @plain_seconds, @restart, @lookup = world, policy, timing, plain_seconds, restart, lookup
         @stats = Hash.new(0)
         @now = 0.0
       end
@@ -542,13 +549,16 @@ module Citron
         v = ClockedVerifier.new(@world, @timing, @plain_seconds)
         out = []
         @policy.restart if @restart
+        lookup = @lookup&.call(@world.prompt)
         VirtualClock.now = @now
         rounds, _, proposed, accepted, _, plain, = DFlash2.decode(v, Handle.new(@world), VOCAB, @world.anchor, n+1, 1 << 20, WIDTH,
-                                                                  @world.sampling, rng, draft_rng, 0.35, @policy) { |id| out << id }
+                                                                  @world.sampling, rng, draft_rng, 0.35, @policy,
+                                                                  lookup: lookup) { |id| out << id }
         @stats[:rounds] += rounds
         @stats[:proposed] += proposed
         @stats[:accepted] += accepted
         @stats[:plain] += plain
+        @stats[:lookup_rounds] += lookup.rounds if lookup
         out.drop(1)
       ensure
         @now = VirtualClock.now
@@ -640,6 +650,21 @@ module Citron
       }
     end
 
+    # Copies whatever match Lookup finds, every round it finds one.
+    class EagerLookup < DFlash2::LookupWindow
+      def propose(limit)
+        tokens, = @index.match(limit)
+        @bin = 0
+        tokens
+      end
+    end
+
+    # A fixed pseudo-random history before the prompt, so the small worlds
+    # find matches (mostly wrong continuations) from the first round.
+    LOOKUP_CONTEXT = Random.new(23).then { |r| Array.new(400) { r.rand(20) } }.freeze
+
+    def self.lookup(kind = DFlash2::LookupWindow) = ->(prompt) { kind.new(Lookup.new(LOOKUP_CONTEXT+prompt), COSTS) }
+
     # Variants of the real policy. :exact must pass, :biased must fail.
     def self.window_variants
       {
@@ -655,6 +680,10 @@ module Citron
         'e decode borderline' => [:exact, ->(w) { ClockedDecodeRunner.new(w, policy: SW.new(COSTS).tap { |p| p.observe_plain(BORDERLINE_PLAIN) },
                                                                             plain_seconds: BORDERLINE_PLAIN, timing: TOKEN_TIMING) }],
         'e decode cheap-plain restart' => [:exact, ->(w) { ClockedDecodeRunner.new(w, plain_seconds: CHEAP_PLAIN, timing: TOKEN_TIMING, restart: true) }],
+        # Prompt lookup rounds (point-mass proposals) mixed into the drafting.
+        'e decode lookup' => [:exact, ->(w) { ClockedDecodeRunner.new(w, lookup: lookup) }],
+        'e decode eager lookup' => [:exact, ->(w) { ClockedDecodeRunner.new(w, lookup: lookup(EagerLookup)) }],
+        'e decode eager lookup cutoff' => [:exact, ->(w) { DecodeRunner.new(w, lookup: lookup(EagerLookup)) }],
         'c post-draw window' => [:biased, ->(w) { Runner.new(w, :post_draw, policy: PostDrawWindow.new) }],
         'c post-draw window 7900xtx' => [:info, ->(w) { Runner.new(w, :post_draw, policy: PostDrawWindow.new(AW::RELATIVE_COST), costs: AW::RELATIVE_COST) }],
         'c lookahead' => [:biased, ->(w) { Runner.new(w, :post_draw, policy: Lookahead.new) }],

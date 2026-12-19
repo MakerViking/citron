@@ -18,7 +18,7 @@ module Citron
     # without markers gets them before its text.
     def run(path, prompt, limit=nil, context_size: nil, gpu_index: nil, draft: nil, langfix: false, looped: nil, sampling: nil,
             seed: draft ? 42 : 1, prefill_batch: nil, dflash2_confidence: nil, dflash2_width: nil, dflash2_adaptive: nil,
-            images: [], mmproj: nil, media_embeddings: [], **sampling_options)
+            lookup: nil, images: [], mmproj: nil, media_embeddings: [], **sampling_options)
       text = prompt.respond_to?(:read) ? prompt.read : File.binread(prompt)
       sampling ||= Sampling.for_prompt(text, draft: draft, **sampling_options)
       start = clock
@@ -56,7 +56,8 @@ module Citron
       end
       generate(model, vocab, ids, limit, media: media, embed: embed, encoder: encoder, sampling: sampling, capacity: capacity, draft: draft,
                langfix: langfix, looped: looped, seed: seed, prefill_batch: prefill_batch, gpu_index: gpu_index, start: start,
-               dflash2_width: dflash2_width, dflash2_confidence: dflash2_confidence, dflash2_adaptive: dflash2_adaptive) do |id|
+               dflash2_width: dflash2_width, dflash2_confidence: dflash2_confidence, dflash2_adaptive: dflash2_adaptive,
+               lookup: lookup) do |id|
         STDOUT.write(Vocab.piece(vocab,id))
         STDOUT.flush
       end
@@ -103,7 +104,7 @@ module Citron
     # before the first prefill; the context check above it sees every image row.
     def generate(model, vocab, ids, limit, sampling:, capacity:, media: [], embed: nil, encoder: nil, draft: nil, langfix: false,
                  looped: nil, seed: draft ? 42 : 1, gpu_index: nil, prefill_batch: nil, dflash2_width: nil, dflash2_confidence: nil,
-                 dflash2_adaptive: nil, start: clock, &emit)
+                 dflash2_adaptive: nil, lookup: nil, start: clock, &emit)
       raise ArgumentError, 'expected a positive output limit' if limit && !limit.positive?
       layout = MRoPE::Layout.new(media).check(ids, 0, embeddings: !embed)
       fill = ->(parent, workspace_bytes, idle) { embed_media(ids, media, layout, embed, encoder, parent, workspace_bytes, idle) } if embed
@@ -113,7 +114,7 @@ module Citron
         # rows (which the ordinary path does not guard) are never image rows.
         raise ArgumentError, 'images must lie inside the prompt, which must end with text' if layout.media.any? { |m| m.slot+m.rows >= ids.size }
       end
-      if !draft && [dflash2_confidence, dflash2_width, dflash2_adaptive].any? { |value| !value.nil? }
+      if !draft && [dflash2_confidence, dflash2_width, dflash2_adaptive, lookup].any? { |value| !value.nil? }
         raise ArgumentError, 'DFlash2 options require --draft'
       end
       sampling = sampling.for_generation(vocab, ids)
@@ -131,7 +132,7 @@ module Citron
       batch = prefill_batch || Qwen4.prefill_batch(ids.size, model: model, capacity: capacity, verifier: !!draft, looped: looped)
       looped = Weights.loop_adapter(looped) if looped
       if draft
-        speculative(model, vocab, ids, limit, draft, sampling, capacity, batch, seed, layout, fill, langfix: langfix, gpu_index: gpu_index, looped: looped, width: width, confidence: confidence, adaptive: adaptive, &emit)
+        speculative(model, vocab, ids, limit, draft, sampling, capacity, batch, seed, layout, fill, langfix: langfix, gpu_index: gpu_index, looped: looped, width: width, confidence: confidence, adaptive: adaptive, lookup: lookup != false, &emit)
       else
         ordinary(model, vocab, ids, limit, start, sampling, capacity, batch, seed, layout, fill, langfix: langfix, gpu_index: gpu_index, looped: looped, &emit)
       end
@@ -293,8 +294,9 @@ module Citron
       embedding&.close
     end
 
-    def speculative(model, vocab, ids, limit, draft, sampling, capacity, batch, seed, layout, fill, langfix:, gpu_index:, looped:, width:, confidence:, adaptive:)
+    def speculative(model, vocab, ids, limit, draft, sampling, capacity, batch, seed, layout, fill, langfix:, gpu_index:, looped:, width:, confidence:, adaptive:, lookup:)
       adaptive = DFlash2.window(sampling) if adaptive
+      lookup = DFlash2::LookupWindow.new(Lookup.new(ids)) if lookup
       rng,draft_rng = Random.new(seed),Random.new(seed ^ 0x85ebca6b)
       graph = DraftGraph.new(draft,width,target:model)
       taps = graph.taps
@@ -329,7 +331,7 @@ module Citron
           anchor = sampling.sample(first_row,rng)
           first = clock
           rounds,emitted,proposed,accepted,elapsed,plain_steps,plain_seconds =
-            DFlash2.decode(v,handle,vocab,anchor,limit,capacity,width,sampling,rng,draft_rng,confidence,adaptive) { |id| yield id }
+            DFlash2.decode(v,handle,vocab,anchor,limit,capacity,width,sampling,rng,draft_rng,confidence,adaptive,lookup:lookup) { |id| yield id }
           secs = clock-first
           if times
             times.sort_by { |_,ms| -ms }.each { |name,ms| warn "prefill GPU %d tokens %-28s %.3f ms" % [timed_tokens,name,ms] }
@@ -346,6 +348,7 @@ module Citron
               warn "%d plain decode steps, %.3f ms/step%s" % [plain_steps,plain_seconds*1000/plain_steps,fallbacks]
             end
             warn "%d rounds, %d/%d accepted, %.3f emitted tokens/round" % [rounds,accepted,proposed,[emitted-1-plain_steps,0].max.to_f/rounds]
+            warn "%d lookup rounds, %d/%d accepted" % [lookup.rounds,lookup.accepted,lookup.proposed] if lookup&.rounds&.positive?
             elapsed.each { |name,time| warn "%.3f ms/round %s" % [time*1000/rounds,name] }
           end
         end

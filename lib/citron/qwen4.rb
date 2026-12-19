@@ -544,19 +544,34 @@ module Citron
       indexer = ops[i+4,2]
       return unless ops[i,4] == [*ropes.first(2),*caches] && ops[i+6,2] == [ropes.last,ring]
       unjoined = [ropes[0],ropes[1],caches[1],ropes[2],caches[0]]
-      decode_move(q, [q,k,v,*indexer,ropes[0],ropes[1],caches[1],ropes[2],ring,caches[0]], unjoined)
+      decode_move(q, [q,k,v,*indexer,ropes[0],ropes[1],caches[1],ropes[2],ring,caches[0]], unjoined, scope: :both)
     end
 
-    # In decode, `list` (the anchor and later ops) replaces the anchor and
-    # the unjoined ops run without a barrier of their own.
-    def decode_move(anchor, list, unjoined = [])
-      @decode_moves << [anchor, list, unjoined]
+    # Verification rows run the attention inputs in decode's phases.
+    prepend(Module.new do
+      private def prompt_op(kernel, groups, args, first, count)
+        start = @prompt_dispatches.size
+        super
+        return unless verify_rows? && kernel.zero?
+        @unjoined_rows ||= decode_moves(rows: true).flat_map { |_,_,unjoined,_| unjoined }.to_h { |op| [op[2].object_id,true] }
+        @prompt_dispatches[start..].each { |op| op[4] = :independent } if @unjoined_rows[args.object_id]
+      end
+    end)
+
+    # In decode and/or verification rows (scope :decode, :rows or :both),
+    # `list` (the anchor and later ops) replaces the anchor and the unjoined
+    # ops run without a barrier of their own.
+    def decode_move(anchor, list, unjoined = [], scope: :decode)
+      @decode_moves << [anchor, list, unjoined, scope]
     end
 
-    def decode_order(ops)
-      return ops if @decode_moves.empty?
-      moves = @decode_moves.to_h { |anchor,list,_| [anchor.object_id,list] }
-      moved = @decode_moves.flat_map { |anchor,list,_| list.reject { |op| op.equal?(anchor) } }.to_h { |op| [op.object_id,true] }
+    def decode_moves(rows: false) = @decode_moves.select { |*,scope| scope == :both || scope == (rows ? :rows : :decode) }
+
+    def decode_order(ops, rows: false)
+      moves = decode_moves(rows: rows)
+      return ops if moves.empty?
+      moved = moves.flat_map { |anchor,list,_| list.reject { |op| op.equal?(anchor) } }.to_h { |op| [op.object_id,true] }
+      moves = moves.to_h { |anchor,list,_| [anchor.object_id,list] }
       ops.each_with_object([]) do |op,result|
         next if moved[op.object_id]
         result.concat(moves.fetch(op.object_id) { [op] })
@@ -608,7 +623,7 @@ module Citron
     def decode_sequence
       ops = scalar_operations
       mark_independent_projections(ops) { |op| [op[0],op[2]] }
-      @decode_moves.each { |_,_,unjoined| unjoined.each { |op| op[3] = :independent } }
+      decode_moves.each { |_,_,unjoined,_| unjoined.each { |op| op[3] = :independent } }
       ops
     end
 
@@ -1008,7 +1023,7 @@ module Citron
 
     def short_operations(scalar: false)
       return apply_row_units(decode_order(@dispatches), 1) if scalar
-      return apply_row_units(@dispatches, @batch) if verify_rows?
+      return apply_row_units(decode_order(@dispatches, rows: true), @batch) if verify_rows?
       # Short prefill tails: FFN units, and the stream normalization with
       # sixteen tiles per stream.
       apply_row_units(@dispatches, @batch, tails: true).each_with_object([]) do |op,result|
@@ -1071,6 +1086,8 @@ module Citron
       qkvz_op = @dispatches.last
       beta_alpha = matrix('ssm_beta_alpha', x)
       short = @dispatches[-2].equal?(qkvz_op) ? [@dispatches.last] : []
+      # The short beta/alpha projection starts first so as not to trail the long one.
+      decode_move(qkvz_op, [*short,qkvz_op], scope: :rows) unless short.empty?
       conv = alloc(channels)
       filter, history = weight('ssm_conv1d.weight').first, state(channels*3)
       record(0, (channels+63)/64, 1, qkvz, filter, history, conv, channels)
@@ -1132,7 +1149,6 @@ module Citron
     end
 
     CONV_EPILOGUE = 4096 # specialization bit in tile_matvec
-    # The short projections `first` start before it so as not to trail it.
     def conv_projection(op, filter, history, conv, channels, first = [])
       formats = @variants.key(op[0])
       return unless formats && (formats.first & ~255) == 0

@@ -1,4 +1,4 @@
-function citron --description 'Start/stop the local Citron model server: citron start [stock|alt] | stop | status | log'
+function citron --description 'Start/stop the local Citron model server: citron start [stock|alt] | stop | status | log | pause | resume'
     set -l models /mnt/samsung970/models
     switch "$argv[1]"
         case start restart
@@ -10,9 +10,14 @@ function citron --description 'Start/stop the local Citron model server: citron 
             end
             mkdir -p ~/.config/citron
             string match -v -r "^MODEL=" < ~/.config/citron/citron.env 2>/dev/null > ~/.config/citron/citron.env.new; echo "MODEL=$model" >> ~/.config/citron/citron.env.new; mv ~/.config/citron/citron.env.new ~/.config/citron/citron.env
+            set -l wait 180
+            if not systemctl --user -q is-active citron.service; and not flock -n /tmp/citron-gpu.lock true
+                echo "a benchmark or optimization job holds the GPU; the server starts when it finishes (up to ~10 min)"
+                set wait 900
+            end
             systemctl --user restart citron.service; or return 1
             echo -n "loading $(basename (dirname $model))"
-            for i in (seq 180)
+            for i in (seq $wait)
                 if curl -s -m 1 http://127.0.0.1:9931/v1/models >/dev/null 2>&1
                     # The weights load onto the GPU with the first request (~8 s); do it now.
                     curl -s -m 300 http://127.0.0.1:9931/v1/chat/completions -H 'Content-Type: application/json' \
@@ -32,7 +37,7 @@ function citron --description 'Start/stop the local Citron model server: citron 
                 sleep 1
             end
             echo
-            echo "still loading after 3 minutes; check: citron log"
+            echo "still loading after "(math $wait / 60)" minutes; check: citron log"
         case stop
             systemctl --user stop citron.service
             # The driver frees VRAM a moment after the process exits.
@@ -49,10 +54,30 @@ function citron --description 'Start/stop the local Citron model server: citron 
                 echo "not running"
             end
             echo "6900 XT VRAM in use: "(math -s0 (cat /sys/bus/pci/devices/0000:03:00.0/mem_info_vram_used) / 1048576)" MiB"
+            test -e /run/user/(id -u)/citron-gpu-paused; and echo "GPU paused for background jobs (citron resume)"
+            pgrep -f '^[^ ]*/reaper SteamLaunch' >/dev/null; and echo "a Steam game is running: background GPU jobs wait"
+            if not systemctl --user -q is-active citron.service; and not flock -n /tmp/citron-gpu.lock true
+                echo "GPU busy with a benchmark or optimization job"
+            end
+        case pause
+            # Background GPU jobs (tools/gpu.sh) wait while this file exists; the server ignores it.
+            touch /run/user/(id -u)/citron-gpu-paused
+            if systemctl --user -q is-active citron.service
+                echo "GPU paused for background jobs; the Citron server still runs (citron stop frees the card)"
+            else if flock -n /tmp/citron-gpu.lock true
+                echo "GPU paused: background jobs wait until 'citron resume'"
+            else
+                echo -n "GPU paused; waiting for the job already on the GPU to finish (up to ~10 min)"
+                flock /tmp/citron-gpu.lock true
+                echo " - the card is free"
+            end
+        case resume
+            rm -f /run/user/(id -u)/citron-gpu-paused
+            echo "GPU resumed: background jobs continue within 15 s"
         case log logs
             journalctl --user -u citron -f -o cat
         case '*'
-            echo "usage: citron start [stock|alt] | stop | status | log"
+            echo "usage: citron start [stock|alt] | stop | status | log | pause | resume"
             return 1
     end
 end

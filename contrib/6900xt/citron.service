@@ -11,6 +11,8 @@ Environment=DRAFT=/mnt/samsung970/models/qwen4-dflash2/Qwen4-35B-A3B-DFlash2-Q8_
 # 0.0.0.0 so Bragi on the Unraid server can reach it; citron-firewall.service limits who gets in.
 Environment=MMPROJ=/mnt/samsung970/models/qwen4-vision/Qwen4-35B-A3B-mmproj-BF16.gguf
 Environment=LISTEN=0.0.0.0:9931
+# The server ignores `citron pause` (tools/gpu.sh); other GPU jobs wait while it runs.
+Environment=CITRON_GPU_PRIORITY=1
 EnvironmentFile=-%h/.config/citron/citron.env
 # Citron has no authentication: refuse to listen beyond loopback unless the firewall rule is active.
 ExecStartPre=/bin/sh -c 'case "$$LISTEN" in 127.*) exit 0;; esac; systemctl is-active -q citron-firewall.service && exit 0; echo "citron-firewall.service is not active; refusing to listen on $$LISTEN" >&2; exit 1'

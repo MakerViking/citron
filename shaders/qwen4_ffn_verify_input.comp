@@ -2,15 +2,15 @@
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_KHR_shader_subgroup_clustered : require
-layout(local_size_x=128) in;
+layout(local_size_x=256) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(push_constant) uniform Params { uint x,router,shared_router,logits,quantized,cols,width; } p;
 void main() {
     uint row=gl_WorkGroupID.x, thread=gl_LocalInvocationIndex, lane=thread%32;
-    uint t=4*gl_WorkGroupID.y+thread/32;
+    uint t=8*gl_WorkGroupID.y+thread/32;
     if(t>=p.width) return;
     if(row<=256) {
-        // Four adjacent waves evaluate the same router weight row.
+        // Eight adjacent waves evaluate the same router weight row.
         uint weight=(row==256 ? p.shared_router : p.router+row*2048)+lane;
         uint x=p.x+t*2048+lane;
         vec2 sums=vec2(0);

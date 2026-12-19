@@ -3,7 +3,7 @@
 # usage: bench-qwen4-cutoff [BASELINE.spv]
 #   Without BASELINE, times build/qwen4_cutoff_prompt.spv alone. With it, both
 #   selectors must emit the same pools and lengths for every token.
-# env: TOKENS (256), END (65536: position after the window), REPS (10),
+# env: TOKENS (256), END (65536: position after the window), KEEP (512), REPS (10),
 #      DIST (lognormal, relu: 40% zero scores, int: integer scores with ties)
 ENV['CITRON_PROFILE'] ||= '1'
 require_relative '../lib/citron/compute'
@@ -12,7 +12,7 @@ rng = Random.new(11)
 tokens = Integer(ENV.fetch('TOKENS','256'))
 finish = Integer(ENV.fetch('END','65536'))
 dist = ENV.fetch('DIST','lognormal')
-keep = 2048
+keep = Integer(ENV.fetch('KEEP','512'))
 positions = Array.new(tokens) { |i| finish-tokens+i }
 stride = finish/4+4
 scores = 0

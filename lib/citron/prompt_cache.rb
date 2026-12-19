@@ -22,10 +22,12 @@ module Citron
     # target graph this cache builds and detached before the graph is freed.
     # sampled_window: false keeps sampled requests on the fixed confidence
     # cutoff, whose output a seed reproduces (--no-dflash2-adaptive).
+    # lookup: false never verifies continuations copied from the context (--no-lookup).
     def initialize(model, vocab, capacity, draft: nil, looped: nil, langfix: false, gpu_index: nil, sessions: 4, ram_mib: 8192,
-                   encoder: nil, sampled_window: true)
+                   encoder: nil, sampled_window: true, lookup: true)
       @encoder = encoder
       @use_sampled_window = sampled_window
+      @use_lookup = lookup
       @looped = Weights.loop_adapter(looped) if looped
       @langfix = langfix
       @session_limit, @budget = sessions, ram_mib*1024**2
@@ -131,8 +133,10 @@ module Citron
                    elsif @use_sampled_window
                      (@sampled_windows[Qwen4Verifier.head_key(sampling.top_k,sampling)] ||= DFlash2::SampledWindow.new).restart
                    end
+        # The whole prompt, cached prefix included, is the lookup history.
+        lookup = DFlash2::LookupWindow.new(Lookup.new(ids)) if @use_lookup
         DFlash2.decode(@target,@drafter,@vocab,token,limit,@capacity,8,sampling,rng,
-                       Random.new(seed ^ 0x85ebca6b),0.35,adaptive,&emit)
+                       Random.new(seed ^ 0x85ebca6b),0.35,adaptive,lookup:lookup,&emit)
       else
         limit.times do |i|
           break if Vocab.eog?(@vocab,token)

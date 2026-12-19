@@ -1,5 +1,6 @@
 require_relative 'qwen4_verifier'
 require_relative 'draft_graph'
+require_relative 'lookup'
 
 module Citron
   module DFlash2
@@ -196,13 +197,101 @@ module Citron
       def ema(old,value) = old ? (1-RATE_ALPHA)*old+RATE_ALPHA*value : value
     end
 
-    def self.decode(v, handle, vocab, anchor, limit, capacity, width, sampling, rng, draft_rng, confidence, adaptive)
+    # Chooses, before each round and from the history alone, between drafting
+    # and verifying the continuation Lookup finds in the context.
+    #
+    # A lookup proposal is a point mass q = 1{x}: DFlash2.accept keeps it with
+    # probability p(x) and otherwise samples the residual max(0, p-q), which is
+    # p without x, renormalized; so each emitted token follows p exactly. The
+    # tokens and their count are functions of the history, and the choice uses
+    # only the history and the outcomes of past rounds, so it precedes every
+    # draw of the round (a stopping time, as for SampledWindow) and sampled
+    # output keeps the target distribution. Greedy output is unchanged: every
+    # emitted token is still the verifier's argmax.
+    #
+    # The policy compares expected tokens per relative round cost: lookup with
+    # the acceptance learned for its match length (k proposals yield
+    # 1+a+...+a**k tokens in a round without drafting) against the recent
+    # tokens per drafted round. Costs come from the window's table, not the
+    # clock, so the choice adds no run-to-run variation for a fixed seed.
+    class LookupWindow
+      # Lower bounds of the match-length buckets, and the prior acceptance of
+      # one proposal in each.
+      BOUNDS = [2,3,4,6,8,12,16,24,32].freeze
+      PRIOR = [0.2,0.5,0.65,0.75,0.8,0.8,0.85,0.9,0.95].freeze
+      PRIOR_WEIGHT = 4
+      DECAY = 0.98
+      # Share of a width-one round spent drafting (2.2 of 9.7 ms on the 6900 XT).
+      DRAFT_SHARE = 0.23
+      DRAFT_ALPHA = 0.1
+      attr_reader :rounds, :proposed, :accepted
+
+      def initialize(index, relative_cost = Compute.matrix? ? AdaptiveWindow::RELATIVE_COST : AdaptiveWindow::RDNA2_RELATIVE_COST)
+        @index, @relative_cost = index, relative_cost
+        @hits = Array.new(BOUNDS.size,0.0)
+        @seen = Array.new(BOUNDS.size,0.0)
+        @rounds = @proposed = @accepted = 0
+        # Until drafted rounds are measured, assume 3.5 tokens from five
+        # proposals (English to code), so short matches do not displace a
+        # drafter that has not been measured yet.
+        @draft_tokens, @draft_cost = 3.5, relative_cost.fetch(5)
+      end
+
+      def push(id) = @index.push(id)
+
+      # The lookup tokens to verify this round (at most limit), or nil to draft.
+      def propose(limit)
+        tokens, length = @index.match(limit)
+        return unless tokens
+        @bin = BOUNDS.rindex { |b| length >= b }
+        a = acceptance(@bin)
+        best = @draft_tokens/@draft_cost
+        count = 0
+        expected = survival = 1.0
+        tokens.each_index do |i|
+          survival *= a
+          expected += survival
+          rate = expected/(@relative_cost.fetch(i+1)-DRAFT_SHARE)
+          best, count = rate, i+1 if rate > best
+        end
+        tokens.first(count) if count.positive?
+      end
+
+      def observe(proposed, accepted)
+        decay
+        # After the first rejection, later proposals were never tested.
+        @seen[@bin] += [accepted+1,proposed].min
+        @hits[@bin] += accepted
+        @rounds += 1
+        @proposed += proposed
+        @accepted += accepted
+      end
+
+      def observe_draft(proposed, accepted)
+        decay
+        @draft_tokens += DRAFT_ALPHA*(accepted+1-@draft_tokens)
+        @draft_cost += DRAFT_ALPHA*(@relative_cost.fetch(proposed)-@draft_cost)
+      end
+
+      private
+
+      # Without fresh lookup rounds a bucket drifts back to its prior.
+      def decay
+        @hits.map! { |v| v*DECAY }
+        @seen.map! { |v| v*DECAY }
+      end
+
+      def acceptance(bin) = (@hits[bin]+PRIOR_WEIGHT*PRIOR[bin])/(@seen[bin]+PRIOR_WEIGHT)
+    end
+
+    def self.decode(v, handle, vocab, anchor, limit, capacity, width, sampling, rng, draft_rng, confidence, adaptive, lookup: nil)
       rounds = emitted = proposed = accepted = plain_steps = 0
       plain_seconds = 0.0
       elapsed = Hash.new(0.0)
       emit = lambda do |id|
         break false if Vocab.eog?(vocab,id)
         yield id
+        lookup&.push(id)
         emitted += 1
         emitted<limit
       end
@@ -210,10 +299,13 @@ module Citron
       while live
         sampling = sampling.after_token(anchor)
         pos = v.position
+        # Copy from the context when the lookup policy expects it to beat
+        # drafting; both choices are made before any draw of the round.
+        copied = lookup.propose(width-1) if lookup && pos+width<=capacity
         # Near capacity, or when the sampled policy decides from past rounds
         # that drafting does not pay, sample the target with a decode step.
         # adaptive is false with --no-dflash2-adaptive, so no safe navigation.
-        fallback = pos+width<=capacity && adaptive && adaptive.plain?
+        fallback = !copied && pos+width<=capacity && adaptive && adaptive.plain?
         if pos+width>capacity || fallback
           handle.flush_injection
           t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
@@ -228,7 +320,13 @@ module Citron
         end
         t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
         round_start = t if adaptive
-        proposals = DFlash2.propose(handle,pos,anchor,width,sampling,draft_rng,confidence,adaptive)
+        if copied
+          # The pending injection reads the tap rows this verification overwrites.
+          handle.flush_injection
+          proposals = copied.map { |id| [id,{id=>1.0}] }
+        else
+          proposals = DFlash2.propose(handle,pos,anchor,width,sampling,draft_rng,confidence,adaptive)
+        end
         elapsed[:inject_and_draft] += Process.clock_gettime(Process::CLOCK_MONOTONIC)-t
         t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
         block = [anchor]+proposals.map(&:first)
@@ -239,7 +337,12 @@ module Citron
         v.commit(1+good,defer:true)
         handle.inject(pos,1+good,defer:true)
         elapsed[:commit] += Process.clock_gettime(Process::CLOCK_MONOTONIC)-t
-        adaptive.observe(good,Process.clock_gettime(Process::CLOCK_MONOTONIC)-round_start) if adaptive
+        if copied
+          lookup.observe(proposals.size,good)
+        else
+          adaptive.observe(good,Process.clock_gettime(Process::CLOCK_MONOTONIC)-round_start) if adaptive
+          lookup&.observe_draft(proposals.size,good)
+        end
         rounds += 1
         accepted += good
         proposed += proposals.size

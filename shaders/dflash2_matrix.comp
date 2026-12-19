@@ -1,0 +1,89 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_clustered : require
+// Q8_0 projection of the DFlash2 forecast rows (wave32, 32 lanes per output).
+// Every output is computed exactly as tile_matvec computes it: lane l sums
+// blocks l, l+32, ... in order and the same clustered reduction adds the 32
+// lanes, so the forecast stays bit-identical. The fixed block count lets the
+// compiler issue the loads of all blocks at once, and a wave computes ROWS
+// rows from one activation load.
+// GATE: silu(first)*second, as tile_matvec with a second format.
+#ifndef ROWS
+#define ROWS 1
+#endif
+const uint WAVES=4;
+layout(local_size_x=32*WAVES) in;
+layout(constant_id=0) const uint TOKENS=8;
+layout(constant_id=1) const uint BLOCKS=64;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+// The slots match tile_matvec's.
+layout(push_constant) uniform Params { uint x,qx,outvec,cols,a,b,residual,inv,tables,rows; } p;
+#include "private_words.glsl"
+
+void main() {
+    uint lane=gl_LocalInvocationID.x%32;
+    uint row0=(gl_WorkGroupID.x*WAVES+gl_LocalInvocationID.x/32)*ROWS;
+    float sum[ROWS][TOKENS];
+#ifdef GATE
+    float up[ROWS][TOKENS];
+#endif
+    [[unroll]] for(uint r=0;r<ROWS;r++) [[unroll]] for(uint t=0;t<TOKENS;t++) {
+        sum[r][t]=0;
+#ifdef GATE
+        up[r][t]=0;
+#endif
+    }
+    [[unroll]] for(uint k=0;k<BLOCKS/32;k++) {
+        uint codes[ROWS][8];
+        float d[ROWS];
+#ifdef GATE
+        uint codes2[ROWS][8];
+        float d2[ROWS];
+#endif
+        // Compact Q8_0 tiles: 32 blocks as eight planes of code words, then the scales.
+        [[unroll]] for(uint r=0;r<ROWS;r++) {
+            uint tile=(row0+r)*(BLOCKS/32)+k;
+            uint base=p.a+tile*272;
+            [[unroll]] for(uint j=0;j<8;j++) codes[r][j]=private_words[base+lane+32*j];
+            d[r]=unpackHalf2x16(private_words[base+256+lane/2]>>(16*(lane%2))).x;
+#ifdef GATE
+            base=p.b+tile*272;
+            [[unroll]] for(uint j=0;j<8;j++) codes2[r][j]=private_words[base+lane+32*j];
+            d2[r]=unpackHalf2x16(private_words[base+256+lane/2]>>(16*(lane%2))).x;
+#endif
+        }
+        [[unroll]] for(uint t=0;t<TOKENS;t++) {
+            uint q=p.qx+(t*BLOCKS+lane+32*k)*10;
+            float scale=uintBitsToFloat(w[q]);
+            int x[8];
+            [[unroll]] for(uint j=0;j<8;j++) x[j]=int(w[q+1+j]);
+            [[unroll]] for(uint r=0;r<ROWS;r++) {
+                ivec2 s=ivec2(0);
+                [[unroll]] for(uint h=0;h<2;h++) [[unroll]] for(uint j=0;j<4;j++)
+                    s[h]+=dotPacked4x8EXT(int(codes[r][4*h+j]),x[4*h+j]);
+                sum[r][t]+=scale*d[r]*float(s.x+s.y);
+#ifdef GATE
+                s=ivec2(0);
+                [[unroll]] for(uint h=0;h<2;h++) [[unroll]] for(uint j=0;j<4;j++)
+                    s[h]+=dotPacked4x8EXT(int(codes2[r][4*h+j]),x[4*h+j]);
+                up[r][t]+=scale*d2[r]*float(s.x+s.y);
+#endif
+            }
+        }
+    }
+    [[unroll]] for(uint r=0;r<ROWS;r++) {
+        uint row=row0+r;
+        float v[TOKENS];
+        [[unroll]] for(uint t=0;t<TOKENS;t++) {
+#ifdef GATE
+            vec2 value=subgroupClusteredAdd(vec2(sum[r][t],up[r][t]),32);
+            v[t]=(value.x/(1.0+exp(-value.x)))*value.y;
+#else
+            v[t]=subgroupClusteredAdd(sum[r][t],32);
+#endif
+        }
+        // Every lane holds all sums; lane t stores token t.
+        if(lane<TOKENS) w[p.outvec+lane*p.rows+row]=floatBitsToUint(v[lane]);
+    }
+}

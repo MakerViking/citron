@@ -87,6 +87,16 @@ build/dflash2_features.spv build/dflash2_top16.spv build/dflash2_attention.spv: 
 build/dflash2.spv: shaders/dflash2.comp | build
 	glslc --target-env=vulkan1.3 -O $< -o $@
 
+all: build/dflash2_matrix.spv build/dflash2_matrix_gate.spv
+
+build/dflash2_matrix.spv build/dflash2_matrix_gate.spv: shaders/dflash2_matrix.comp shaders/private_words.glsl | build
+
+build/dflash2_matrix.spv:
+	glslc --target-env=vulkan1.3 -DROWS=2 -O $< -o $@
+
+build/dflash2_matrix_gate.spv:
+	glslc --target-env=vulkan1.3 -DROWS=2 -DGATE -O $< -o $@
+
 all: build/qwen4_expert_tile4.spv build/qwen4_expert_tile16.spv
 
 build/qwen4_expert_tile%.spv: shaders/tile_matvec.comp shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl | build

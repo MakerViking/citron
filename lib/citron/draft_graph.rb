@@ -7,6 +7,7 @@ module Citron
   class DraftGraph
     SELECTOR_TABLES = %w[selector_predecessor.weight selector_successor.weight].freeze
     MATRIX_FORMAT = {'BF16'=>16, 'Q8_0'=>40, 'Q6_K'=>46}.freeze
+    DFLASH2_OPS = %w[norm conv attention merge selector].freeze
     attr_reader :taps
 
     # Device-local arena: weights (except a head shared with the target), the
@@ -187,8 +188,9 @@ module Citron
       if @gpu_times
         count = Compute.last_times(@ctx,@gpu_times,@forecast_labels.size)
         raise 'draft timestamp count mismatch' unless count==@forecast_labels.size
-        @forecast_labels.zip(@gpu_times.unpack('d*')).group_by(&:first).each do |name,rows|
-          warn "draft GPU %s %.3f ms" % [name,rows.sum(&:last)]
+        @forecast_labels.zip(@gpu_times.unpack('d*')).group_by { |(stage,_),_| stage }.each do |stage,rows|
+          warn "draft GPU %s %.3f ms" % [stage,rows.sum(&:last)]
+          rows.group_by { |(_,op),_| op }.each { |op,times| warn "draft GPU   %s/%s %.3f ms" % [stage,op,times.sum(&:last)] }
         end
         @gpu_times = nil
       end
@@ -265,8 +267,8 @@ module Citron
     end
 
     # join: false lets the next dispatch run concurrently; its barrier covers both.
-    def dispatch(pipe,grid,*args,join:true)
-      @profile_labels << @stage if @profile_labels
+    def dispatch(pipe,grid,*args,join:true,op:nil)
+      @profile_labels << [@stage,op || (pipe.zero? ? DFLASH2_OPS[args[0]] : @kernels.key(pipe).first)] if @profile_labels
       x,y,z=grid
       params=args.pack('L*').ljust(64,"\0")
       join ? Compute.record_grid(@ctx,pipe,params,x,y||1,z||1) : Compute.record_grid_unjoined(@ctx,pipe,params,x,y||1,z||1)
@@ -281,17 +283,27 @@ module Citron
       if !prepared && (format>=32 || second_format>=32)
         dispatch(kernel('prepare'),[cols*batch/32],input,0,0,0,0,@qx,0,0,0)
       end
+      op=name.sub(/\Ablk\.\d+\./,'').delete_suffix('.weight')
+      q8=MATRIX_FORMAT.fetch('Q8_0')
+      # dflash2_matrix.comp computes Q8_0 forecast rows as tile_matvec does, bit for bit.
+      if !head && batch==@width && format==q8 && [0,q8].include?(second_format) && (cols/32)%32==0 && rows%8==0
+        shader=gate ? 'dflash2_matrix_gate' : 'dflash2_matrix'
+        dispatch(kernel(shader,[batch,cols/32]),[rows/8],input,@qx,out,cols,@weights.fetch(name),
+                 gate ? @weights.fetch(gate) : 0,0,0,0,rows,join:join,op:op)
+        return
+      end
       tile=[batch,8].min
       shader=tile==8 ? 'tile_prompt' : "qwen4_verify#{tile}"
       shader="dflash2_head#{tile}" if head && @shared_head
       weights = head && @shared_head ? @buffers.last.last : @weights.fetch(name)
       pipe=kernel(shader,[format,second_format])
-      dispatch(pipe,[rows/4,batch/tile],input,@qx,out,cols,weights,gate ? @weights.fetch(gate) : 0,0,0,0,rows,join:join)
+      dispatch(pipe,[rows/4,batch/tile],input,@qx,out,cols,weights,gate ? @weights.fetch(gate) : 0,0,0,0,rows,join:join,op:op)
     end
 
-    # The norm also prepares its output (@qx) for the next projection.
+    # The norm also prepares its output (@qx) for the next projection. Each
+    # of a row's 16 workgroups writes 128 channels.
     def norm(x,out,weight,batch)
-      dispatch(0,[1,batch],0,x,out,2048,@weights.fetch(weight),1,0,0,0,0,@qx)
+      dispatch(0,[16,batch],0,x,out,2048,@weights.fetch(weight),1,0,0,0,0,@qx)
     end
 
     # A block records the query projection, which reads the same prepared
@@ -303,7 +315,7 @@ module Citron
       yield if block_given?
       keys,values=@kv[layer]
       dispatch(0,[2,batch],0,@k,keys,128,@weights.fetch(block+'attn_k_norm.weight'),2,mode==1 ? @inject_params : @params,mode,values,@v,
-               join:!block_given?)
+               join:!block_given?,op:'kv_norm')
     end
 
     def record_injection(n)
@@ -334,7 +346,7 @@ module Citron
         matrix(b+'attn_conv_proj.weight',@norm,@dynamic,n,prepared:true)
         convolution(b+'attn',@norm,@convolved,0,prepare:true)
         kv(i,n,@convolved,2) { matrix(b+'attn_q.weight',@convolved,@proj,n,prepared:true) }
-        dispatch(0,[16,n],0,@proj,@q,128,@weights.fetch(b+'attn_q_norm.weight'),16,@params,0)
+        dispatch(0,[16,n],0,@proj,@q,128,@weights.fetch(b+'attn_q_norm.weight'),16,@params,0,op:'q_norm')
         # Rows vary fastest, so the eight reads of each K/V tile run close together.
         dispatch(kernel('dflash2_attention'),[n,64,2],@q,@tiles,*@kv[i],@params)
         dispatch(0,[16,n],3,@tiles,@convolved,0,0,0,0,0,0,0,@qx)

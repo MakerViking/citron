@@ -40,6 +40,9 @@ void norm() {
     uint n=p.a, start=(row*p.c+group)*n;
     float ss=0;
     if(n==2048u) {
+        // Each of the row's 16 workgroups sums all squares in the same order
+        // and writes its own 128 channels (group).
+        start=row*n;
         // A fixed trip count lets the compiler issue all sixteen loads at once.
         // Start from e (zero here): with a literal zero the compiler turns the
         // first fma into a product and then sums the first two squares in the
@@ -66,13 +69,11 @@ void norm() {
             w[p.outv+(slot*2+group)*64+lane]=packHalf2x16(vec2(lo,hi));
             w[p.f+(slot*2+group)*64+lane]=packHalf2x16(vec2(readf(p.g+start+lane),readf(p.g+start+lane+64)));
         }
-    } else if(n==2048u && p.h!=0u) {
-        [[unroll]] for(uint u=0;u<16;u++) {
-            uint i=lane+128*u;
-            float v=readf(p.x+start+i)*inv*readf(p.b+i);
-            put(p.outv+start+i,v);
-            quantize((start+i)/32,v);
-        }
+    } else if(n==2048u) {
+        uint i=lane+128*group;
+        float v=readf(p.x+start+i)*inv*readf(p.b+i);
+        put(p.outv+start+i,v);
+        if(p.h!=0u) quantize((start+i)/32,v);
     } else {
         for(uint i=lane;i<n;i+=128) put(p.outv+start+i,readf(p.x+start+i)*inv*readf(p.b+i));
     }

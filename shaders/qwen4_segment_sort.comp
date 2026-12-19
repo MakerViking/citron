@@ -1,0 +1,36 @@
+#version 460
+// Prompt op 38 (segment_experts in qwen4_ops.glsl) with 1024 threads instead
+// of 64: the same tile descriptors, (first job)|(jobs << 24) for runs of at
+// most `tile` jobs of one expert in expert order, zeros up to `segments`,
+// then the jobs grouped by expert. As in op 38, the order of the jobs within
+// an expert follows the atomics; every assignment's sums are independent of it.
+layout(local_size_x=1024) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform Params { uint ids,order,jobs,tile,segments; } p;
+shared uint counts[256],cursor[256],total_tiles;
+
+void main() {
+    uint tid=gl_LocalInvocationIndex;
+    if(tid<256) counts[tid]=0;
+    barrier();
+    for(uint job=tid;job<p.jobs;job+=1024) atomicAdd(counts[w[p.ids+job]],1);
+    barrier();
+    if(tid<256) {
+        uint offset=0,first_tile=0;
+        for(uint id=0;id<tid;id++) {
+            uint n=counts[id];
+            offset+=n;
+            first_tile+=(n+p.tile-1)/p.tile;
+        }
+        uint count=counts[tid],t=first_tile;
+        for(uint j=0;j<count;j+=p.tile) w[p.order+t++]=(offset+j)|(min(count-j,p.tile)<<24);
+        cursor[tid]=offset;
+        if(tid==255) total_tiles=t;
+    }
+    barrier();
+    for(uint i=total_tiles+tid;i<p.segments;i+=1024) w[p.order+i]=0;
+    for(uint job=tid;job<p.jobs;job+=1024) {
+        uint dest=atomicAdd(cursor[w[p.ids+job]],1);
+        w[p.order+p.segments+dest]=job;
+    }
+}

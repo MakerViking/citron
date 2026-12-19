@@ -375,6 +375,16 @@ module Citron
           return
         end
         return if kernel == 2 && @silu_pack.key?(args[0])
+        # Op 28 for every position in parallel, then its state shift.
+        if kernel.zero? && args.first == 28 && args[13].zero?
+          x,gated,normalized,weight,history,y,width = args[1,7]
+          params = [x,gated,normalized,weight,history,y,width,*[x,gated,normalized,y].map { |a| @strides.fetch(a) },count,0]
+          shader = prompt_kernel('qwen4_ple_conv_prompt')
+          @prompt_dispatches << [shader,params.pack('L*').ljust(64,"\0"),(width+63)/64,count]
+          params[-1] = 1
+          @prompt_dispatches << [shader,params.pack('L*').ljust(64,"\0"),(width+63)/64,1]
+          return
+        end
         if kernel == 2 && args[1].zero? && args[3].zero? && args[7].zero? &&
            !@partial_slots.key?(args[0]) && !@partial_slots.key?(args[5])
           x,qx = args[0],args[5]
@@ -784,7 +794,12 @@ module Citron
         if args[13].zero? || @previous_order != order
           sort = segmented ? [38,args[10],@expert_order,jobs,64,segments] :
                              [37,args[10],@expert_order,jobs,@expert_tile,@ordered_jobs]
-          @prompt_dispatches << [0,sort.pack('L*').ljust(64,"\0"),1,1]
+          if segmented && !@matrix
+            # Op 38 with 1024 threads.
+            @prompt_dispatches << [prompt_kernel('qwen4_segment_sort'),sort.drop(1).pack('L*').ljust(64,"\0"),1,1]
+          else
+            @prompt_dispatches << [0,sort.pack('L*').ljust(64,"\0"),1,1]
+          end
           @previous_order = order
         end
         if segmented

@@ -63,6 +63,11 @@ Every change below keeps the output byte-identical: the same greedy text with an
 - **Prefill kernels:** `qwen4_delta_wave` loads 8 positions per group instead of 4, `qwen4_routed_dot4` uses 2 waves and 8 down rows, and the 8192×260 hyper-connection down projections use a new 5-rows-per-cluster kernel (`qwen4_projection_rows_prompt.comp`). About +3% prefill at batch 1024.
 - Tried and dropped: fusing the decode stream norm into the hyper-connection projection (bit-exact but slower end to end) and processing several verify rows per `qwen4_mix_q8` workgroup (latency-bound, no gain).
 
+**Drafter kernels (December 19)**
+- The forecast's Q8_0 projections run on `dflash2_matrix.comp`: two rows per wave share each activation load and a fixed block count lets every weight load issue at once. Each output keeps `tile_matvec`'s summation order, so the drafter's proposals are bit-identical. The drafter's 2048-wide norm runs on 16 workgroups per row instead of one. The forecast's GPU time drops from 2.01 to 1.92 ms per round.
+- `CITRON_PROFILE_DRAFT=1` reports each op's GPU time within a stage.
+- Tried and dropped: adding the residual convolution to the projections' epilogue and quantizing the gated FFN product in its own projection (both bit-exact, no gain or slower), and one row per wave.
+
 **DFlash2 with sampling**
 - **Adaptive window for sampling** (`DFlash2::SampledWindow`, now the default; upstream allows the adaptive window only for greedy): before drawing each draft, the window decides whether verifying it raises the expected tokens per second. The decision uses only the confidence of that row's draft distribution, the acceptance learned per confidence bucket and the measured round costs. It never looks at the draw itself, so the window is a stopping time and the output keeps exactly the target's sampling distribution. When past rounds show drafting below 92% of the plain decode rate, it runs plain decode steps and re-probes drafting with backoff; each request measures its own drafting rate first. Greedy keeps the post-draft `AdaptiveWindow` and byte-identical output. A fixed seed no longer reproduces sampled text, because the window learns from timings; `--no-dflash2-adaptive` restores the reproducible cutoff rule, for stdin generation and, given with `--listen`, for every served request.
 

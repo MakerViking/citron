@@ -296,7 +296,7 @@ module Citron
 
     def speculative(model, vocab, ids, limit, draft, sampling, capacity, batch, seed, layout, fill, langfix:, gpu_index:, looped:, width:, confidence:, adaptive:, lookup:)
       adaptive = DFlash2.window(sampling) if adaptive
-      lookup = DFlash2::LookupWindow.new(Lookup.new(ids)) if lookup
+      lookup = lookup ? DFlash2::LookupWindow.new(Lookup.new(ids)) : nil
       rng,draft_rng = Random.new(seed),Random.new(seed ^ 0x85ebca6b)
       graph = DraftGraph.new(draft,width,target:model)
       taps = graph.taps

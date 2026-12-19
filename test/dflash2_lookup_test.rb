@@ -213,6 +213,7 @@ class LookupTest < Minitest::Test
     def rewind(n, _) = tokens.slice!(n..)
     def transfer_kv(n, data = nil) = data ? nil : tokens.first(n)
     def draft_buffers = nil
+    def select_head(*) = nil
     def langfix_phase=(_); end
     def prefill(ids, media: [])
       return if ids.empty?

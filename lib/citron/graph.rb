@@ -57,6 +57,12 @@ module Citron
       end
     end
 
+    # The first word after the weights. A graph that borrows them (owner:) may
+    # start its own region there.
+    def weights_end
+      @weights.each_value.map { |offset,t,expand| offset + (weight_row_bytes(t,expand)*t.dims.drop(1).reduce(1,:*)+3)/4 }.max
+    end
+
     attr_reader :zero
 
     def kv_bytes(tokens)

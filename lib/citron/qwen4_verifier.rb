@@ -226,6 +226,40 @@ module Citron
     end
   end
 
+  # Output heads for other sampling configurations, without rebuilding the
+  # target. A head borrows the first head's weights (owner:) and runs in the
+  # region after them, which held the first head's own buffers: once one has
+  # been built, the first head never runs again. One borrowed head exists at
+  # a time; switching builds the next one (a few ms, no weight upload).
+  class HeadSlot
+    def initialize(owner, build, gpu_index)
+      @owner, @build, @gpu_index = owner, build, gpu_index
+      @start = owner.weights_end
+      # The largest head: 64 candidates and logit penalties.
+      largest = build.(64,Sampling.new(presence_penalty: 1.0),owner:owner,start:@start)
+      owner.storage_bytes = [owner.arena_bytes,largest.arena_bytes].max
+    end
+
+    # [graph, context, arena] of a running head; previous is the last trunk
+    # group's [context, output].
+    def open(candidates, sampling, previous)
+      close
+      graph = @build.(candidates,sampling,owner:@owner,start:@start)
+      raise 'output head exceeds its region' if graph.arena_bytes > @owner.arena_bytes
+      @lifetime = Compute::Lifetime.new
+      head = nil
+      graph.run(resident:true,previous:previous,gpu_index:@gpu_index,readback:true,lifetime:@lifetime) do |ctx,arena,_|
+        head = [graph,ctx,arena]
+      end
+      head
+    end
+
+    def close
+      @lifetime&.close
+      @lifetime = nil
+    end
+  end
+
   class Qwen4Verifier
     attr_reader :position, :device
 
@@ -235,19 +269,28 @@ module Citron
       raise ArgumentError, 'invalid candidate count' unless candidates.between?(1,64)
       layers = model.metadata.fetch('qwen4exp.block_count')-model.metadata.fetch('qwen4exp.nextn_predict_layers')
       options = {split_ffn: split_ffn, prompt_tokens: prompt_tokens, prompt_cache_layer: layers-1}
+      head = lambda do |count,config,**placement|
+        if ordinary
+          Qwen4.new(model,[],capacity,logits:true,langfix:langfix,candidates:count,sampling:config,**placement)
+        else
+          Qwen4VerifierGraph.new(model,[],capacity,batch:8,logits:true,langfix:langfix,candidates:count,sampling:config,**placement)
+        end
+      end
       if ordinary
         groups = Qwen4CompletionGraph.groups(model,0...layers,capacity,batch,looped:looped,**options)
-        groups << Qwen4.new(model,[],capacity,logits:true,langfix:langfix,candidates:candidates,sampling:sampling)
       else
         groups = Qwen4VerifierGraph.groups(model,0...layers,capacity,batch,taps:taps,looped:looped,device_features:device_features,**options)
-        groups << Qwen4VerifierGraph.new(model,[],capacity,batch:8,logits:true,langfix:langfix,candidates:candidates,sampling:sampling)
       end
+      groups << head.(candidates,sampling)
+      heads = HeadSlot.new(groups.last,head,gpu_index) if lifetime
       embedding = Qwen4Embedding.new(model)
       lifetime&.defer { embedding.close }
       images = MRoPE.supports?(model)
       bind = lambda do |active,device|
         if active.size == groups.size
-          work.call(new(active,embedding,capacity,candidates,device,batch,sampling,track: !!lifetime,images:images))
+          # Borrowed heads go before the head whose weights they use.
+          lifetime&.defer { heads.close }
+          work.call(new(active,embedding,capacity,candidates,device,batch,sampling,track: !!lifetime,images:images,heads:heads))
         else
           g = groups.fetch(active.size)
           prev = [active.last[1],active.last[0].output] unless active.empty?
@@ -261,8 +304,10 @@ module Citron
       embedding&.close unless lifetime
     end
 
-    def initialize(active, embedding, capacity, candidates, device, batch, sampling=nil, track: false, images: false)
+    def initialize(active, embedding, capacity, candidates, device, batch, sampling=nil, track: false, images: false, heads: nil)
       @active, @embedding, @capacity, @candidates, @device = active, embedding, capacity, candidates, device
+      @heads = heads
+      @head_key = Qwen4Verifier.head_key(candidates,sampling)
       @batch = batch
       @images = images
       @layout = MRoPE::Layout.new([])
@@ -276,6 +321,27 @@ module Citron
 
     attr_reader :tokens
     attr_writer :langfix_phase
+
+    # What an output head compiles in: its candidate count and logit penalties.
+    def self.head_key(candidates, sampling)
+      [candidates, *([sampling.presence_penalty, sampling.repetition_penalty] if sampling&.penalties?)]
+    end
+
+    # Switch to the output head for another sampling configuration (server).
+    # The target's KV, recurrent state and tokens are untouched, so the live
+    # sequence and every checkpoint stay valid.
+    def select_head(candidates, sampling)
+      key = Qwen4Verifier.head_key(candidates,sampling)
+      return if key == @head_key
+      raise 'pending verification' if @pending
+      raise 'this target has a single output head' unless @heads
+      trunk,ctx, = @active[-2]
+      @active[-1] = @heads.open(candidates,sampling,[ctx,trunk.output])
+      @chain[-1] = @active.last[1]
+      @candidates, @head_key = candidates, key
+      # The same history a head with penalties keeps from the start.
+      @penalty_history = (@layout.recent_text(@tokens,0,Sampling::HISTORY) if sampling.penalties?)
+    end
 
     # The images of the live sequence (Citron::Media, absolute slots), which
     # place the rope positions of every later row.

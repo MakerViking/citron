@@ -10,6 +10,8 @@ class PromptCacheTest < Minitest::Test
       @tokens, @rows = [], []
     end
     def position = @tokens.size
+    def heads = @heads ||= []
+    def select_head(candidates, sampling) = heads << [candidates, sampling.presence_penalty, sampling.repetition_penalty]
     def state_bytes = 16
     def kv_bytes(n) = 8*n
     def snapshot = position
@@ -131,7 +133,8 @@ class PromptCacheTest < Minitest::Test
 
   def with_cache(sessions: 4, ram_mib: 8192, target: Target, encoder: nil)
     cache = Citron::PromptCache.new(nil,nil,32768,sessions:sessions,ram_mib:ram_mib,encoder:encoder)
-    open = ->(*, **, &ready) { ready.call(@target = target.new) }
+    @opened = []
+    open = ->(*, **options, &ready) { @opened << options; ready.call(@target = target.new) }
     Citron::Qwen4Verifier.stub(:open, open) { yield cache }
   ensure
     cache.close
@@ -189,6 +192,25 @@ class PromptCacheTest < Minitest::Test
       assert_equal 3,warm(cache,[1,2,3,9])
       @sampling = Citron::Sampling.new(temperature:0.5,top_k:4)
       assert_equal 3,warm(cache,[1,2,3,4])
+    end
+  end
+
+  # Sampling settings select an output head; the graphs are built once, with
+  # prompt tails for every remainder, and the live sequence stays on device.
+  def test_sampling_changes_switch_heads_without_rebuilding
+    with_cache do |cache|
+      @sampling = Citron::Sampling.new(temperature:0)
+      assert_equal 0,warm(cache,[1,2,3,4])
+      target = @target
+      @sampling = Citron::Sampling.new(temperature:0.5,top_k:4,presence_penalty:1.5)
+      assert_equal 3,warm(cache,[1,2,3,4])
+      @sampling = Citron::Sampling.new(temperature:0)
+      assert_equal 3,warm(cache,[1,2,3,4])
+      assert_same target, @target
+      assert_equal 1, @opened.size
+      assert_equal :any, @opened.first[:prompt_tokens]
+      assert_equal [1,0.0], @opened.first.values_at(:candidates,:sampling).then { |k,s| [k,s.presence_penalty] }
+      assert_equal [[4,1.5,1.0],[1,0.0,1.0]], target.heads
     end
   end
 
@@ -385,7 +407,6 @@ class PromptCacheTest < Minitest::Test
   # Regression: a parked session whose whole prompt is cached (no prefill
   # rows) must step with its own images, not the previously live session's.
   def test_restored_session_with_a_full_hit_steps_with_its_own_images
-    # The same sampling configuration throughout, so the graph is never rebuilt.
     @sampling = Citron::Sampling.new(temperature:0)
     with_cache(target: MediaTarget) do |cache|
 
@@ -441,10 +462,10 @@ class PromptCacheTest < Minitest::Test
       warm_images(cache,ids,a,&embed)
       assert_equal [[true,0],[true,0]], seen
       assert_equal [[:attach,:parent_context,1024]], encoder.events
-      # A different sampling configuration rebuilds the graph: detach, attach.
+      # A different sampling configuration keeps the graphs and the encoder.
       @sampling = Citron::Sampling.new(temperature:0.5,top_k:4)
       warm(cache,[1,2,3])
-      assert_equal [[:attach,:parent_context,1024],[:detach],[:attach,:parent_context,1024]], encoder.events
+      assert_equal [[:attach,:parent_context,1024]], encoder.events
     end
     assert_equal [:detach], encoder.events.last
   end

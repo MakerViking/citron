@@ -1,0 +1,208 @@
+#!/usr/bin/env ruby
+# Sampling switches on one server against fresh servers (needs the GPU).
+#
+# Starts bin/citron --listen on a free loopback port, sends a sequence of
+# streamed requests that change the sampling settings, and prints each
+# request's time to first token and the digest of its text. With
+# --references it then starts one fresh server per setting, replays only that
+# setting's requests in the same order and requires identical text, so a
+# request's output depends neither on the other settings served before it nor
+# on which request built the graphs. Greedy settings are deterministic;
+# sampled ones are when the seed fixes every draw (without --draft, or with
+# --draft and --no-dflash2-adaptive).
+#
+#   check-sampling-switch [--wrap CMD] [--references] [--max-tokens N]
+#     [--out FILE] --prompt chat:FILE|raw:FILE... --sequence SETTING:PROMPT,...
+#     -- SERVER-ARGS...
+#
+# A chat prompt is one user message (POST /v1/chat/completions), an image
+# prompt a PNG with a request to describe it (needs --mmproj), and a raw prompt
+# is sent verbatim to /v1/completions. PROMPT is the index of a --prompt.
+# --wrap runs each server through CMD (split on spaces), e.g. a GPU lock.
+require 'digest'
+require 'etc'
+require 'json'
+require 'net/http'
+require 'optparse'
+require 'rbconfig'
+require 'socket'
+
+SETTINGS = {
+  'G' => {'temperature' => 0},
+  'S' => {'temperature' => 0.8, 'top_k' => 20, 'top_p' => 0.95, 'seed' => 7},
+  'GP' => {'temperature' => 0, 'presence_penalty' => 1.5},
+  'SP' => {'temperature' => 1.0, 'top_k' => 40, 'top_p' => 0.9, 'presence_penalty' => 1.0, 'repetition_penalty' => 1.05, 'seed' => 11},
+  'SK' => {'temperature' => 0.6, 'top_k' => 64, 'top_p' => 1.0, 'min_p' => 0.05, 'seed' => 3}
+}.freeze
+
+citron = File.expand_path('../bin/citron', __dir__)
+wrap = []
+prompts = []
+sequence = nil
+references = false
+max_tokens = 128
+out = nil
+sample = nil
+parser = OptionParser.new do |o|
+  o.banner = "Usage: #{$0} [options] --prompt KIND:FILE... --sequence SETTING:PROMPT,... -- SERVER-ARGS..."
+  o.on('--citron PATH', 'bin/citron to run (default: this checkout)') { |p| citron = p }
+  o.on('--wrap CMD', 'Run each server through CMD') { |c| wrap = c.split }
+  o.on('--prompt SPEC', 'chat:FILE, raw:FILE or image:FILE (repeatable)') do |s|
+    kind, file = s.split(':', 2)
+    raise OptionParser::InvalidArgument, s unless %w[chat raw image].include?(kind) && file
+    prompts << [kind, kind == 'image' ? File.binread(file) : File.read(file)]
+  end
+  o.on('--sequence LIST', Array, "SETTING:PROMPT items; settings #{SETTINGS.keys.join(', ')}") do |list|
+    sequence = list.map do |item|
+      name, index = item.split(':')
+      raise OptionParser::InvalidArgument, item unless SETTINGS.key?(name) && index&.match?(/\A\d+\z/)
+      [name, Integer(index)]
+    end
+  end
+  o.on('--references', 'Compare with one fresh server per setting') { references = true }
+  o.on('--max-tokens N', Integer, 'Output tokens per request (default 128)') { |n| max_tokens = n }
+  o.on('--out FILE', 'Write the results as JSON') { |f| out = f }
+  o.on('--sample FILE', 'Record FILE after each request (e.g. a VRAM counter)') { |f| sample = f }
+end
+parser.parse!
+abort parser.to_s unless sequence && !prompts.empty? && sequence.all? { |_, i| i < prompts.size }
+server_args = ARGV
+
+def clock = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+
+def free_port
+  server = TCPServer.new('127.0.0.1', 0)
+  server.addr[1]
+ensure
+  server&.close
+end
+
+# One server process group: started here and stopped here only.
+def with_server(wrap, citron, args)
+  port = free_port
+  log = IO.popen('mktemp /tmp/check-sampling-switch.XXXXXX', &:read).strip
+  pid = Process.spawn(*wrap, RbConfig.ruby, citron, '--listen', "127.0.0.1:#{port}", *args,
+                      in: File::NULL, out: log, err: log, pgroup: true)
+  http = Net::HTTP.new('127.0.0.1', port)
+  http.read_timeout = 3600
+  loop do
+    abort "server exited, see #{log}" if Process.wait(pid, Process::WNOHANG)
+    begin
+      break if http.get('/health').is_a?(Net::HTTPSuccess)
+    rescue SystemCallError, IOError
+      sleep 1
+    end
+  end
+  yield http, log
+ensure
+  if pid
+    begin
+      Process.kill('TERM', -pid)
+      Process.wait(pid)
+    rescue Errno::ESRCH, Errno::ECHILD
+    end
+  end
+end
+
+def request(http, kind, text, setting, max_tokens)
+  body = SETTINGS.fetch(setting).merge('stream' => true, 'max_tokens' => max_tokens)
+  if kind == 'chat'
+    path = '/v1/chat/completions'
+    body['messages'] = [{'role' => 'user', 'content' => text}]
+  elsif kind == 'image'
+    path = '/v1/chat/completions'
+    url = "data:image/png;base64,#{[text].pack('m0')}"
+    body['messages'] = [{'role' => 'user', 'content' => [{'type' => 'image_url', 'image_url' => {'url' => url}},
+                                                         {'type' => 'text', 'text' => 'Describe this image in detail.'}]}]
+  else
+    path = '/v1/completions'
+    body['prompt'] = text
+  end
+  post = Net::HTTP::Post.new(path, 'Content-Type' => 'application/json')
+  post.body = JSON.generate(body)
+  output = +''
+  first = timings = nil
+  error = nil
+  start = clock
+  http.request(post) do |res|
+    raise "HTTP #{res.code}: #{res.body}" unless res.is_a?(Net::HTTPSuccess)
+    buffer = +''
+    res.read_body do |chunk|
+      buffer << chunk
+      while (line = buffer.slice!(/\A[^\n]*\n/))
+        data = line.strip.delete_prefix('data: ')
+        next if data.empty? || data == '[DONE]' || !line.start_with?('data: ')
+        event = JSON.parse(data)
+        error = event['error'] if event['error']
+        timings = event['timings'] if event['timings']
+        choice = event.fetch('choices', []).first or next
+        piece = kind != 'raw' ? choice.fetch('delta', {}).values_at('reasoning_content', 'content').compact.join : choice['text'].to_s
+        next if piece.empty?
+        first ||= clock
+        output << piece
+      end
+    end
+  end
+  raise "server error: #{error}" if error
+  {ttft: first ? first - start : nil, seconds: clock - start, text: output, md5: Digest::MD5.hexdigest(output),
+   cache_n: timings&.fetch('cache_n'), prompt_n: timings&.fetch('prompt_n'), prompt_ms: timings&.fetch('prompt_ms'),
+   predicted_n: timings&.fetch('predicted_n'), decode_tps: timings&.fetch('predicted_per_second')}
+end
+
+def busy_jiffies = File.read('/proc/stat')[/\Acpu +(.*)$/, 1].split.map(&:to_i).values_at(0, 1, 2, 5, 6, 7).sum
+
+# Cores used by other processes while the server ran (timing runs on a busy
+# host are suspect).
+def other_cores
+  busy, wall, own = busy_jiffies, clock, Process.times
+  yield
+  t = Process.times
+  cpu = t.utime + t.stime + t.cutime + t.cstime - (own.utime + own.stime + own.cutime + own.cstime)
+  [(busy_jiffies - busy) / Etc.sysconf(Etc::SC_CLK_TCK) - cpu, 0].max / (clock - wall)
+end
+
+def run(label, wrap, citron, args, prompts, items, max_tokens, sample)
+  results = nil
+  load = other_cores do
+    results = run_server(label, wrap, citron, args, prompts, items, max_tokens, sample)
+  end
+  warn format('%s: %.2f other cores', label, load)
+  results.each { |r| r[:other_cores] = load }
+end
+
+def run_server(label, wrap, citron, args, prompts, items, max_tokens, sample)
+  with_server(wrap, citron, args) do |http, log|
+    warn "#{label}: server log #{log}"
+    items.map do |setting, index|
+      kind, text = prompts.fetch(index)
+      r = request(http, kind, text, setting, max_tokens)
+      r[:sample] = File.read(sample).strip if sample
+      warn format('%s %-3s prompt %d: first token %.3f s (server prompt %.0f ms, %d cached, %d fresh), %d tokens at %.1f tok/s, md5 %s',
+                  label, setting, index, r[:ttft] || -1, r[:prompt_ms].to_f, r[:cache_n].to_i, r[:prompt_n].to_i,
+                  r[:predicted_n].to_i, r[:decode_tps].to_f, r[:md5][0, 8])
+      r.merge(setting: setting, prompt: index)
+    end
+  end
+end
+
+results = {server_args: server_args, sequence: sequence.map { |s, i| "#{s}:#{i}" }}
+results[:switched] = run('switched', wrap, citron, server_args, prompts, sequence, max_tokens, sample)
+failed = false
+if references
+  results[:references] = {}
+  sequence.map(&:first).uniq.each do |setting|
+    items = sequence.select { |s, _| s == setting }
+    fresh = run("fresh #{setting}", wrap, citron, server_args, prompts, items, max_tokens, sample)
+    results[:references][setting] = fresh
+    switched = results[:switched].select { |r| r[:setting] == setting }
+    switched.zip(fresh).each_with_index do |(a, b), i|
+      same = a[:md5] == b[:md5]
+      failed ||= !same
+      puts format('%s %-3s request %d (prompt %d): switched %s fresh %s', same ? 'SAME' : 'DIFF', setting, i, a[:prompt],
+                  a[:md5][0, 8], b[:md5][0, 8])
+    end
+  end
+end
+File.write(out, JSON.pretty_generate(results)) if out
+puts(references ? (failed ? 'FAIL: outputs depend on the request history' : 'PASS: every setting matches its fresh server') : 'done')
+exit(failed ? 1 : 0)

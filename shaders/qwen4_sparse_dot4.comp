@@ -2,6 +2,7 @@
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_EXT_integer_dot_product : require
 #extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 // Sparse prompt attention without matrix cores (RDNA2). One workgroup handles
 // one token and one K/V head for the eight query heads sharing it, so every
 // selected K and V row is read once and reused by all eight heads.
@@ -80,10 +81,11 @@ void main() {
     uint sh=tid/32, sp=tid%32; // softmax: head and tile position
     uint cw=tid%64, st=tid/64; // P.V: code word (four channels) and position stream
     barrier();
+    // Lane qb keeps head qh*2+(j^qb/4) in q[j], the order its Q.K slots use.
     uvec4 q[2][4];
     float qs[2];
     [[unroll]] for(uint j=0;j<2;j++) {
-        uint hb=(qh*2+j)*8+qb;
+        uint hb=(qh*2+(j^(qb/4)))*8+qb;
         [[unroll]] for(uint i=0;i<4;i++) q[j][i]=shm[hb*4+i];
         qs[j]=qscale[hb];
     }
@@ -123,9 +125,10 @@ void main() {
             load_vs=private_words[p.v+row+Q8_SCALE_OFFSET+lb/2];
         }
         {
+            // Slot j*4+i holds head qh*2+(j^qb/4) at position qg*4+(i^qb%4).
             float dots[8];
             [[unroll]] for(uint i=0;i<4;i++) {
-                uint pos=qg*4+i;
+                uint pos=qg*4+(i^(qb%4));
                 uvec4 k0=shm[(pos*8+qb)*2], k1=shm[(pos*8+qb)*2+1];
                 float ks=kscale[pos][qb];
                 [[unroll]] for(uint j=0;j<2;j++) {
@@ -141,13 +144,15 @@ void main() {
                     dots[j*4+i]=float((hd<<8)-(hd<<1)+ld)*(qs[j]*ks);
                 }
             }
-            // Sum the eight key blocks. Lane qb keeps head qh*2+qb/4 at
-            // position qg*4+qb%4.
-            float mine=0.0;
-            [[unroll]] for(uint e=0;e<8;e++) {
-                float sum=subgroupClusteredAdd(dots[e],8);
-                mine=qb==e ? sum : mine;
-            }
+            // Sum the eight key blocks. A reduce-scatter over lane^1, lane^2
+            // and lane^4 adds the same pairs as subgroupClusteredAdd(x,8) under
+            // RADV (lane^1, lane^2, then the mirrored half), and leaves lane qb
+            // with slot 0: head qh*2+qb/4 at position qg*4+qb%4.
+            // The identity shuffle keeps each product from fusing into the
+            // first addition as an FMA (precise here would reach acc through shm).
+            [[unroll]] for(uint r=0;r<8;r+=2) dots[r]=subgroupShuffleXor(dots[r],0)+subgroupShuffleXor(dots[r+1],1);
+            [[unroll]] for(uint r=0;r<8;r+=4) dots[r]+=subgroupShuffleXor(dots[r+2],2);
+            float mine=dots[0]+subgroupShuffleXor(dots[4],4);
             uint pos=qg*4+qb%4;
             scores[qh*2+qb/4][pos]=start+pos<=end ? mine*(1.0/16.0) : -1.0/0.0;
         }

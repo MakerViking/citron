@@ -18,6 +18,7 @@ These figures come from a 16K-token prompt with greedy decoding and prefill batc
 | DFlash2 drafter, code | same | **220–265 tok/s** | 172K |
 | DFlash2 drafter, English prose | same | ~140 tok/s (no gain) | 172K |
 | Kernel round, Dec 18 (64K prompt, see below) | **3,540 tok/s** | 136–138 tok/s; DFlash2 **173** English, **254** Python | 172K |
+| Kernel round 2, Dec 19 (64K prompt, see below) | **3,730–3,750 tok/s** | 145–146 tok/s; DFlash2 **184** English, **276** Python | same |
 
 - **Context:** Citron sizes the context to the free VRAM when it starts. A desktop running on the same card uses about 1.8 GiB, which leaves room for about 53K tokens. With the display on the integrated GPU, the card is free for 213K tokens, or 172K with the drafter loaded.
 - **DFlash2 is lossless:** greedy output with the drafter is byte-identical to greedy output without it.
@@ -28,14 +29,14 @@ These figures come from a 16K-token prompt with greedy decoding and prefill batc
 
 Same benchmark as upstream's 64K table in [benchmark.md](benchmark.md#q4-and-iq3-against-llamacpp-and-strata-at-64k): Strata's frozen 65,024-token trial-zero prompts, a 65,536-token context, IQ3_XXS GSQ-RCO, greedy, 256 output tokens, `bin/citron-bench ordinary|dflash`. Each cell is **prompt eval / decode** in tokens/s, one run each. The 6900 XT runs were taken while other processes used under 3.5 CPU cores.
 
-| Prompt | DFlash2 | RX 6900 XT, `8eb66b0` | RX 6900 XT, after the kernel round | RX 7900 XTX (upstream `e5cbe3f`) | 6900 XT now as % of 7900 XTX |
-| --- | --- | ---: | ---: | ---: | ---: |
-| English | Off | 3,284 / 135.4 | 3,543 / 136.1 | 4,537 / 161.85 | 78% / 84% |
-| English | On | 3,438 / 149.7 | 3,537 / **173.0** | 4,080 / 202.11 | 87% / 86% |
-| Python | Off | 3,418 / 135.9 | 3,541 / 138.3 | 4,512 / 159.71 | 78% / 87% |
-| Python | On | 3,447 / 222.7 | 3,545 / **253.6** | 4,065 / 281.28 | 87% / 90% |
+| Prompt | DFlash2 | RX 6900 XT, `8eb66b0` | RX 6900 XT, after the kernel round | RX 6900 XT, after kernel round 2 | RX 7900 XTX (upstream `e5cbe3f`) | 6900 XT now as % of 7900 XTX |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| English | Off | 3,284 / 135.4 | 3,543 / 136.1 | 3,732 / 145.4 | 4,537 / 161.85 | 82% / 90% |
+| English | On | 3,438 / 149.7 | 3,537 / 173.0 | 3,742 / **183.6** | 4,080 / 202.11 | 92% / 91% |
+| Python | Off | 3,418 / 135.9 | 3,541 / 138.3 | 3,748 / 146.1 | 4,512 / 159.71 | 83% / 91% |
+| Python | On | 3,447 / 222.7 | 3,545 / 253.6 | 3,738 / **275.8** | 4,065 / 281.28 | 92% / 98% |
 
-The kernel round (below) left every output byte-identical: all four runs reproduce the `8eb66b0` text exactly.
+Both kernel rounds (below) left every output byte-identical: all runs reproduce the `8eb66b0` text exactly. The kernel round 2 column is the mean of two runs, interleaved with two runs of the previous tree, which gave 3,512 / 136.9, 3,524 / 171.6, 3,525 / 138.4 and 3,524 / 257.9.
 
 - **Hardware gap:** the 6900 XT has about half the memory bandwidth of the 7900 XTX (512 vs 960 GB/s) and no matrix cores, so prefill uses packed int8 dot products instead of WMMA.
 - **DFlash2 prefill:** on the 6900 XT, DFlash2 prefills at the same batch of 1024 as ordinary generation, so it loses no prefill speed. Upstream's `e5cbe3f` verifier prefilled at a narrower width. Upstream's later `96819db` closes that gap on the 7900 XTX: 4,556 / 180.27 ordinary and 4,558 / 234.54 with DFlash2 on English, in a 256K window that does not fit on a 16 GiB card.
@@ -63,10 +64,14 @@ Every change below keeps the output byte-identical: the same greedy text with an
 - **Prefill kernels:** `qwen4_delta_wave` loads 8 positions per group instead of 4, `qwen4_routed_dot4` uses 2 waves and 8 down rows, and the 8192×260 hyper-connection down projections use a new 5-rows-per-cluster kernel (`qwen4_projection_rows_prompt.comp`). About +3% prefill at batch 1024.
 - Tried and dropped: fusing the decode stream norm into the hyper-connection projection (bit-exact but slower end to end) and processing several verify rows per `qwen4_mix_q8` workgroup (latency-bound, no gain).
 
-**Drafter kernels (December 19)**
-- The forecast's Q8_0 projections run on `dflash2_matrix.comp`: two rows per wave share each activation load and a fixed block count lets every weight load issue at once. Each output keeps `tile_matvec`'s summation order, so the drafter's proposals are bit-identical. The drafter's 2048-wide norm runs on 16 workgroups per row instead of one. The forecast's GPU time drops from 2.01 to 1.92 ms per round.
-- `CITRON_PROFILE_DRAFT=1` reports each op's GPU time within a stage.
-- Tried and dropped: adding the residual convolution to the projections' epilogue and quantizing the gated FFN product in its own projection (both bit-exact, no gain or slower), and one row per wave.
+**Kernel round 2 (December 19)**
+
+Again every output stays byte-identical: the greedy gates with and without the drafter, `check-verify-rows` at every width, sampled runs with `--no-dflash2-adaptive`, prefill at batches 512 and 1024, and image prompts. Against the tree before this round (interleaved 4K runs, medians): prefill 3,734 → 3,968 tok/s (+6.3%), plain decode 140.4 → 146.4 tok/s (+4.3%), greedy DFlash2 237.8 → 254.4 tok/s (+7.0%), sampled DFlash2 221.8 → 239.0 tok/s (+7.7%). The arena grows by 13 MiB at a 32K context; the fitted context does not change. The share of each change comes from removing it from the finished tree:
+- **Prefill** (+6.9% prefill): the hyper-connection up projection and the stream mix run as one kernel (`qwen4_hc_mix_butterfly`), which also normalizes the streams itself, so the 32 MB gate and normalized-stream buffers are no longer written. Q8 packing uses eight blocks per workgroup (`qwen4_quantize_prompt`, with the SiLU fused in `qwen4_silu_quantize_prompt`), the PLE convolution runs every position in parallel instead of serially, the expert segment sort uses 1024 threads, the butterfly panels load each activation block once for all rows, and the FP32 router does 16 rows per workgroup.
+- **Verification projections** (+4.2% greedy DFlash2 on English, +5.8% on code): projections with up to 512 output rows (the hyper-connection down projections, beta/alpha, attention K/V, the indexer) give each verified token its own workgroup with the decode kernel, instead of at most 128 workgroups for all tokens. A width-8 verification drops from about 15.1 to 13.6 ms. The verification expert kernels use 256-thread groups and eight router rows per group.
+- **Decode barriers** (+4.8% plain decode, +1.7–2.0% DFlash2): attention inputs run in three barrier phases instead of eleven, in decode and in verification rows; the causal convolution runs in the QKV/gate projection's epilogue, and the DeltaNet gate and Q8 packing in `qwen4_delta_scalar`'s. A decode step goes from 748 to 688 dispatches and from 688 to 568 barriers; its GPU time drops from 7.22 to 6.80 ms.
+- **Drafter kernels** (+1.0–1.1% DFlash2): the forecast's Q8_0 projections run on `dflash2_matrix.comp`, where two rows per wave share each activation load and a fixed block count lets every weight load issue at once. Each output keeps `tile_matvec`'s summation order, so the drafter's proposals are bit-identical. The drafter's 2048-wide norm runs on 16 workgroups per row instead of one. The forecast's GPU time drops from 2.01 to 1.92 ms per round. `CITRON_PROFILE_DRAFT=1` reports each op's GPU time within a stage.
+- Tried and dropped: a reduced draft vocabulary (the 49K most frequent tokens; drafting is 0.8 ms faster per round, but acceptance falls 6–12% and code gets slower), a re-measured adaptive-window cost table (no gain, and it weakened a negative control in `check-dflash2-window-exactness`), splitting larger projections, a shared-memory down kernel for the verification experts, the residual convolution in the drafter projections' epilogue, and `half_planes` with 16 tokens (not bit-identical).
 
 **DFlash2 with sampling**
 - **Adaptive window for sampling** (`DFlash2::SampledWindow`, now the default; upstream allows the adaptive window only for greedy): before drawing each draft, the window decides whether verifying it raises the expected tokens per second. The decision uses only the confidence of that row's draft distribution, the acceptance learned per confidence bucket and the measured round costs. It never looks at the draw itself, so the window is a stopping time and the output keeps exactly the target's sampling distribution. When past rounds show drafting below 92% of the plain decode rate, it runs plain decode steps and re-probes drafting with backoff; each request measures its own drafting rate first. Greedy keeps the post-draft `AdaptiveWindow` and byte-identical output. A fixed seed no longer reproduces sampled text, because the window learns from timings; `--no-dflash2-adaptive` restores the reproducible cutoff rule, for stdin generation and, given with `--listen`, for every served request.

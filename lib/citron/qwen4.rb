@@ -55,6 +55,7 @@ module Citron
       @combined_norm = {}
       @prefill_mix = {}
       @silu_pack = {}
+      @mix_inverse = {}
       @mixer_down_q8 = {}
       @mixer_low = {}
       @recurrent_pack = {}
@@ -201,7 +202,7 @@ module Citron
         return args + combined + @stream_prepares.fetch(args[2])[1,3]
       end
       if kernel.zero? && args.first == 22 && (mix = @prefill_mix[args[2]])
-        return args + [mix.last]
+        return args + mix.drop(1)
       end
       if kernel.zero? && args.first == 21 && (packed = @silu_pack[args[3]])
         return args + [packed]
@@ -328,7 +329,8 @@ module Citron
         if args.first==36 && (combined=@combined_norm[args[2]])
           residual,norm,normalized,qx,eps = @stream_prepares.fetch(args[2])
           x,branch,inject = combined
-          params = [x,branch,inject,residual,norm,normalized,qx,eps,@strides.fetch(inject)]
+          normalized,inverse = 0,args[2] if @mix_inverse.key?(args[2])
+          params = [x,branch,inject,residual,norm,normalized,qx,eps,@strides.fetch(inject),inverse.to_i]
           @prompt_dispatches << [prompt_kernel('qwen4_combine_norm'),params.pack('L*').ljust(64,"\0"),4,count]
           return
         end
@@ -341,7 +343,8 @@ module Citron
         else
           # The up projection's butterfly panel finishes the four gates of a
           # channel in one lane cluster and mixes the streams as op 22 does.
-          params = [args[1],quantized,args[3],256,weight,args[5],0,0,@table_offset,args[4]*args[5]]
+          _,_,residual,inverse,norm = mix
+          params = [residual,quantized,args[3],256,weight,args[5],norm,inverse,@table_offset,args[4]*args[5]]
           shader = prompt_kernel('qwen4_hc_mix_butterfly',[TILES.fetch('Q8_0').first|1024,0])
           @prompt_dispatches << [shader,params.pack('L*').ljust(64,"\0"),args[4]/16,count/64]
         end
@@ -353,7 +356,8 @@ module Citron
             # Same normalization as qwen4_combine_norm, so a layer's result
             # does not depend on where the graph groups begin.
             residual,norm,normalized,qx,eps = params
-            combined = [residual,0,0,0,norm,normalized,qx,eps,0]
+            normalized,inverse = 0,args[2] if @mix_inverse.key?(args[2])
+            combined = [residual,0,0,0,norm,normalized,qx,eps,0,inverse.to_i]
             @prompt_dispatches << [prompt_kernel('qwen4_combine_norm'),combined.pack('L*').ljust(64,"\0"),4,count]
           else
             @prompt_dispatches << [prompt_kernel('qwen4_norm_prepare'),params.pack('L*').ljust(64,"\0"),groups,count]
@@ -938,7 +942,13 @@ module Citron
       if !head && rank==256 && streams==4 && @emb==2048 && up[1].type=='Q8_0'
         if @batch >= 128
           low_q = @quantized.fetch(low)
-          @prefill_mix[gates] = [up.first,low_q] if @matrix || (@strides.fetch(normalized)==input_width && @strides.fetch(mixed)==@emb)
+          if @matrix
+            @prefill_mix[gates] = [up.first,low_q]
+          elsif [@strides.fetch(x),@strides.fetch(inverse),@strides.fetch(mixed)] == [input_width,streams,@emb]
+            # qwen4_hc_mix_butterfly normalizes the streams itself.
+            @prefill_mix[gates] = [up.first,low_q,x,inverse,norm]
+            @mix_inverse[inverse] = true
+          end
           @silu_pack[low] = low_q if !@matrix && rank%32 == 0
           tensor = weight("#{down_name}.weight")[1]
           if tensor.type == 'Q8_0' && tensor.dims == [8192,260]

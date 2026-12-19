@@ -5,7 +5,7 @@
 layout(local_size_x=64) in;
 layout(binding=0,std430) buffer Arena {uint w[];};
 #include "private_words.glsl"
-layout(push_constant) uniform Params {uint x,branch,inject,result,norm,normalized,qx,eps,inject_stride;} p;
+layout(push_constant) uniform Params {uint x,branch,inject,result,norm,normalized,qx,eps,inject_stride,inverse;} p;
 uint lane=gl_LocalInvocationIndex;
 shared float scratch[64];
 #define QWEN4
@@ -28,10 +28,13 @@ void main() {
         ss+=y*y;
     }
     float inv=inversesqrt(sum64(ss)*(1.0/2048.0)+uintBitsToFloat(p.eps));
+    // Without a normalized output its consumer (qwen4_hc_mix_butterfly)
+    // recomputes residual*inv*norm from the stream and this factor.
+    if(p.inverse!=0 && lane==0) w[p.inverse+token*4+stream]=floatBitsToUint(inv);
     [[unroll]] for(uint j=0;j<32;j++) {
         uint i=lane+j*64;
         float v=residual[j]*inv*uintBitsToFloat(private_words[p.norm+stream*2048+i]);
-        w[p.normalized+first+i]=floatBitsToUint(v);
+        if(p.normalized!=0) w[p.normalized+first+i]=floatBitsToUint(v);
         float scale=subgroupClusteredMax(abs(v),32)/127.0;
         int code=scale==0 ? 0 : int(roundEven(v/scale));
         int sum=subgroupClusteredAdd(code,32);

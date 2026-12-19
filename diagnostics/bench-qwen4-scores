@@ -1,7 +1,8 @@
 #!/usr/bin/env ruby
 # Time pooled indexer scorers on one prompt window from device-local memory.
 # usage: bench-qwen4-scores [shader[:rows]...]  (default qwen4_scores_prompt:32)
-# env: TOKENS (1024), END (16384: position after the window), REPS (10)
+# env: TOKENS (1024), END (16384: position after the window), REPS (10),
+#      BASELINE (a SPIR-V file whose scores each shader must match bit for bit)
 ENV['CITRON_PROFILE'] ||= '1'
 require_relative '../lib/citron/compute'
 vk = Citron::Compute
@@ -16,6 +17,8 @@ keys = query+tokens*512
 pos = keys+stride*64
 out = pos+tokens
 words = out+tokens*stride
+compare = words
+words += tokens*stride
 shader = ->(name) { File.expand_path("../build/#{name}.spv",__dir__) }
 specs = (ARGV.empty? ? ['qwen4_scores_prompt:32'] : ARGV).map { |a| n,r = a.split(':'); [n,Integer(r || 32)] }
 specs.each do |name,rows|
@@ -25,6 +28,25 @@ specs.each do |name,rows|
     arena[query*4,tokens*512*4] = Array.new(tokens*512) { rng.rand*2-1 }.pack('e*')
     arena[keys*4,stride*64*4] = Array.new(stride*128) { rng.rand(0x2400..0x3c00) | (rng.rand(2)<<15) }.pack('v*')
     arena[pos*4,tokens*4] = positions.pack('L*')
+    if (baseline = ENV['BASELINE'])
+      other = File.binread(baseline)
+      vk.check(vk.add_kernel(ctx,other,other.size))
+      targets = [out,compare]
+      arena[out*4,tokens*stride*8] = "\xff".b*(tokens*stride*8)
+      [2,1].each_with_index do |k,i|
+        args = [query,keys,targets[i],pos,keep,stride,tokens].pack('L*').ljust(64,"\0")
+        vk.record_grid(ctx,k,args,256,(tokens+rows-1)/rows,1)
+      end
+      vk.check(vk.finish(ctx))
+      vk.check(vk.run(ctx))
+      results = targets.map { |t| arena[t*4,tokens*stride*4] }
+      abort "#{name} scores differ from #{baseline}" unless results[0] == results[1]
+      written = results[0].unpack('L*').count { |v| v != 0xffffffff }
+      expected = positions.sum { |q| n = (q+1)/4; n > keep ? n : 0 }
+      abort "#{name} wrote #{written} scores, expected #{expected}" unless written == expected
+      puts "#{name}: #{written} scores identical to #{File.basename(baseline)}"
+      next
+    end
     vk.check(vk.upload(ctx))
     reps = Integer(ENV.fetch('REPS','10'))
     args = [query,keys,out,pos,keep,stride,tokens].pack('L*').ljust(64,"\0")

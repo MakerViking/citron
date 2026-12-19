@@ -1,11 +1,17 @@
 #version 460
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_ballot : require
+#ifdef PROMPT
+#extension GL_EXT_control_flow_attributes : require
+#endif
 layout(local_size_x=256) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
 #ifdef PROMPT
 layout(push_constant) uniform Params { uint scores,selected,last,position,keep,stride,first; } p;
-shared uint coarse[8][256], greater_count;
+// Sixteen copies of the coarse histogram, one per lane modulo 16, padded so
+// that lanes adding to the same bin hit different banks. Scores crowd into a
+// few bins, and same-address LDS atomics within a wave serialize.
+shared uint coarse[16][257], segment_greater[32], segment_equal[32];
 #else
 layout(push_constant) uniform Params {
     uint op,scores,selected,last,position,keep,tile_bins,cutoff;
@@ -16,6 +22,31 @@ shared uint waves[32],histogram[64],candidates[1024];
 shared uint bucket,count,rank_in_bucket,threshold,tail;
 // Number bins in subgroup scan order.
 uint lane=gl_SubgroupID*gl_SubgroupSize+gl_SubgroupInvocationID;
+
+uint coarse_bin(uint v) { return uint(clamp(int(v>>20)-888,0,255)); }
+
+#ifdef PROMPT
+// The prompt passes read DEPTH scores per lane before using any, so each wave
+// keeps several loads in flight: with one workgroup per token, a window has
+// too few waves to hide the load latency otherwise.
+const uint DEPTH=4;
+void load_scores(uint scores, uint first, uint step, uint end, out uint v[DEPTH]) {
+    [[unroll]] for(uint j=0;j<DEPTH;j++) v[j]=w[scores+min(first+j*step,end-1)];
+}
+
+// Append the scores of the cutoff bin, using one atomic per contributing wave.
+void compact_bin(uint i, uint v, uint n) {
+    bool member=i<n && coarse_bin(v)==bucket;
+    uvec4 ballot=subgroupBallot(member);
+    uint matches=subgroupBallotBitCount(ballot);
+    if(matches!=0) {
+        uint start=0;
+        if(subgroupElect()) start=atomicAdd(tail,matches);
+        start=subgroupBroadcastFirst(start);
+        if(member) candidates[start+subgroupBallotExclusiveBitCount(ballot)]=v;
+    }
+}
+#endif
 
 // Number of items in preceding lanes across the entire workgroup.
 uint prefix_count(uint count) {
@@ -43,12 +74,16 @@ void main() {
 
     uint local=0;
 #ifdef PROMPT
-    for(uint g=0;g<gl_NumSubgroups;g++) coarse[g][lane]=0;
+    for(uint g=0;g<16;g++) coarse[g][lane]=0;
     barrier();
-    for(uint i=lane;i<n;i+=256)
-        atomicAdd(coarse[gl_SubgroupID][uint(clamp(int(w[scores+i]>>20)-888,0,255))],1);
+    for(uint i=lane;i<n;i+=256*DEPTH) {
+        uint v[DEPTH];
+        load_scores(scores,i,256,n,v);
+        [[unroll]] for(uint j=0;j<DEPTH;j++)
+            if(i+j*256<n) atomicAdd(coarse[lane%16][coarse_bin(v[j])],1);
+    }
     barrier();
-    for(uint g=0;g<gl_NumSubgroups;g++) local+=coarse[g][lane];
+    for(uint g=0;g<16;g++) local+=coarse[g][lane];
 #else
     for(uint t=0;t<(n+511)/512;t++) local+=w[p.tile_bins+256*t+lane];
 #endif
@@ -64,6 +99,13 @@ void main() {
     // The coarse histogram already gives the high score bits and exact rank.
     // Compact just the cutoff bin, using one atomic per contributing wave.
     bool compact=count<=1024;
+#ifdef PROMPT
+    for(uint base=0;compact && base<n;base+=256*DEPTH) {
+        uint v[DEPTH];
+        load_scores(scores,base+lane,256,n,v);
+        [[unroll]] for(uint j=0;j<DEPTH;j++) compact_bin(base+j*256+lane,v[j],n);
+    }
+#else
     for(uint base=0;compact && base<n;base+=256) {
         uint i=base+lane,v=i<n ? w[scores+i] : 0;
         bool member=i<n && uint(clamp(int(v>>20)-888,0,255))==bucket;
@@ -76,6 +118,7 @@ void main() {
             if(member) candidates[start+subgroupBallotExclusiveBitCount(ballot)]=v;
         }
     }
+#endif
     barrier();
     uint mask=0;
     int shift=30;
@@ -88,6 +131,28 @@ void main() {
     }
     barrier();
     for(;shift>=0;shift-=6) {
+#ifdef PROMPT
+        // The coarse copies are free again: tied scores spread over sixteen
+        // copies of each fine bin too.
+        for(uint g=0;g<16;g++) coarse[g][lane]=0;
+        barrier();
+        if(compact) {
+            for(uint i=lane;i<count;i+=256) {
+                uint v=candidates[i];
+                if((v&mask)==threshold) atomicAdd(coarse[lane%16][(v>>shift)&63],1);
+            }
+        } else {
+            for(uint i=lane;i<n;i+=256*DEPTH) {
+                uint v[DEPTH];
+                load_scores(scores,i,256,n,v);
+                [[unroll]] for(uint j=0;j<DEPTH;j++)
+                    if(i+j*256<n && (v[j]&mask)==threshold) atomicAdd(coarse[lane%16][(v[j]>>shift)&63],1);
+            }
+        }
+        barrier();
+        uint bin_count=0;
+        if(lane<64) for(uint g=0;g<16;g++) bin_count+=coarse[g][lane];
+#else
         if(lane<64) histogram[lane]=0;
         barrier();
         for(uint i=lane;i<(compact ? count : n);i+=256) {
@@ -96,6 +161,7 @@ void main() {
         }
         barrier();
         uint bin_count=lane<64 ? histogram[lane] : 0;
+#endif
         uint remaining=rank_in_bucket;
         uint before=prefix_count(bin_count);
         barrier();
@@ -108,20 +174,40 @@ void main() {
     }
 #ifdef PROMPT
     // Emit scores above the cutoff in input order, then as many ties as fit.
-    uint a=n*lane/256,b=n*(lane+1)/256,ng=0,ne=0;
-    for(uint i=a;i<b;i++) {
-        uint v=w[scores+i];
-        ng+=uint(v>threshold);
-        ne+=uint(v==threshold);
+    // Each wave owns one contiguous segment and reads it coalesced: once to
+    // count, once to place each lane's pool by ballot rank.
+    uint wave=gl_SubgroupID,size=gl_SubgroupSize,segment=(n+gl_NumSubgroups-1)/gl_NumSubgroups;
+    uint a=min(n,wave*segment),b=min(n,a+segment),ng=0,ne=0;
+    for(uint i=a+gl_SubgroupInvocationID;i<b;i+=size*DEPTH) {
+        uint v[DEPTH];
+        load_scores(scores,i,size,b,v);
+        [[unroll]] for(uint j=0;j<DEPTH;j++) {
+            ng+=uint(i+j*size<b && v[j]>threshold);
+            ne+=uint(i+j*size<b && v[j]==threshold);
+        }
     }
-    uint g=prefix_count(ng);
+    ng=subgroupAdd(ng);
+    ne=subgroupAdd(ne);
+    if(subgroupElect()) { segment_greater[wave]=ng; segment_equal[wave]=ne; }
     barrier();
-    if(lane==255) greater_count=g+ng;
-    uint e=prefix_count(ne)+greater_count;
-    for(uint i=a;i<b;i++) {
-        uint v=w[scores+i];
-        if(v>threshold) w[selected+g++]=i;
-        else if(v==threshold && e<p.keep) w[selected+e++]=i;
+    uint g=0,e=0;
+    for(uint s=0;s<gl_NumSubgroups;s++) {
+        if(s<wave) { g+=segment_greater[s]; e+=segment_equal[s]; }
+        e+=segment_greater[s];
+    }
+    for(uint base=a;base<b;base+=size*DEPTH) {
+        uint v[DEPTH];
+        load_scores(scores,base+gl_SubgroupInvocationID,size,b,v);
+        [[unroll]] for(uint j=0;j<DEPTH;j++) {
+            uint i=base+j*size+gl_SubgroupInvocationID;
+            bool greater=i<b && v[j]>threshold,equal=i<b && v[j]==threshold;
+            uvec4 above=subgroupBallot(greater),tied=subgroupBallot(equal);
+            uint at=e+subgroupBallotExclusiveBitCount(tied);
+            if(greater) w[selected+g+subgroupBallotExclusiveBitCount(above)]=i;
+            else if(equal && at<p.keep) w[selected+at]=i;
+            g+=subgroupBallotBitCount(above);
+            e+=subgroupBallotBitCount(tied);
+        }
     }
 #else
     if(lane==0) w[p.cutoff]=threshold;

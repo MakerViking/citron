@@ -1,0 +1,64 @@
+#!/usr/bin/env ruby
+# Time and compare prompt pool selectors (qwen4_cutoff_prompt) on one window.
+# usage: bench-qwen4-cutoff [BASELINE.spv]
+#   Without BASELINE, times build/qwen4_cutoff_prompt.spv alone. With it, both
+#   selectors must emit the same pools and lengths for every token.
+# env: TOKENS (256), END (65536: position after the window), KEEP (512), REPS (10),
+#      DIST (lognormal, relu: 40% zero scores, int: integer scores with ties)
+ENV['CITRON_PROFILE'] ||= '1'
+require_relative '../lib/citron/compute'
+vk = Citron::Compute
+rng = Random.new(11)
+tokens = Integer(ENV.fetch('TOKENS','256'))
+finish = Integer(ENV.fetch('END','65536'))
+dist = ENV.fetch('DIST','lognormal')
+keep = Integer(ENV.fetch('KEEP','512'))
+positions = Array.new(tokens) { |i| finish-tokens+i }
+stride = finish/4+4
+scores = 0
+pos = scores+tokens*stride
+outputs = 2.times.map { |i| pos+tokens+i*tokens*(keep+2) }
+words = outputs.last+tokens*(keep+2)
+gauss = -> { Math.sqrt(-2*Math.log(1-rng.rand))*Math.cos(2*Math::PI*rng.rand) }
+value = case dist
+        when 'lognormal' then -> { Math.exp(gauss.())*8 }
+        when 'relu' then -> { rng.rand < 0.4 ? 0.0 : Math.exp(gauss.())*8 }
+        when 'int' then -> { rng.rand(1500).to_f }
+        else abort "unknown DIST #{dist}"
+        end
+data = Array.new(tokens*stride) { value.() }.pack('e*')
+shaders = [ARGV[0], File.expand_path('../build/qwen4_cutoff_prompt.spv',__dir__)].compact
+fill = lambda do |arena|
+  arena[scores*4,data.bytesize] = data
+  arena[pos*4,tokens*4] = positions.pack('L*')
+end
+args = ->(out) { [scores,out,out+tokens*(keep+1),pos,keep,stride,0].pack('L*').ljust(64,"\0") }
+code = shaders.map { |s| File.binread(s) }
+if shaders.size == 2
+  vk.open(words*4,shaders[0]) do |ctx,arena|
+    vk.check(vk.add_kernel(ctx,code[1],code[1].size))
+    fill.(arena)
+    2.times { |k| vk.record(ctx,k,args.(outputs[k]),tokens) }
+    vk.check(vk.finish(ctx))
+    vk.check(vk.run(ctx))
+    a,b = outputs.map { |o| arena[o*4,tokens*(keep+2)*4] }
+    abort "selections differ (#{dist}, end #{finish})" unless a == b
+    puts "identical selections for #{tokens} tokens (#{dist}, end #{finish})"
+  end
+end
+vk.open(words*4,shaders[0]) do |ctx,arena|
+  vk.check(vk.add_kernel(ctx,code[1],code[1].size)) if shaders.size == 2
+  fill.(arena)
+  vk.check(vk.upload(ctx))
+  reps = Integer(ENV.fetch('REPS','10'))
+  shaders.size.times { |k| reps.times { vk.record(ctx,k,args.(outputs[k]),tokens) } }
+  vk.check(vk.finish(ctx))
+  vk.check(vk.run(ctx))
+  buf = "\0"*(8*reps*shaders.size)
+  n = vk.last_times(ctx,buf,reps*shaders.size)
+  times = buf.unpack('d*').first(n)
+  shaders.each_with_index do |s,k|
+    dt = times[k*reps,reps].min
+    puts "%-40s %8.3f ms per %d tokens ending at %d (%s)" % [File.basename(s),dt,tokens,finish,dist]
+  end
+end

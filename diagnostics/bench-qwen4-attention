@@ -2,6 +2,8 @@
 # Time RDNA2 sparse prompt attention kernels on a synthetic batch:
 # 1024 tokens, 16 query heads over 2 K/V heads, 2048 selected positions each.
 # usage: bench-qwen4-attention [shader...]   (default: qwen4_sparse_dot4 and the qk/value/end path)
+# env: BASELINE=FILE compares qwen4_sparse_dot4 with FILE bit for bit on random
+#      K/V rows instead of timing.
 ENV['CITRON_PROFILE'] ||= '1' # per-dispatch GPU timestamps
 require_relative '../lib/citron/compute'
 vk = Citron::Compute
@@ -32,8 +34,13 @@ vk.open(words*4,shader.call('qwen4_sparse_qk')) do |ctx,arena|
   arena[q*4,tokens*heads*1024] = Array.new(tokens*heads*256) { rng.rand*2-1 }.pack('e*')
   arena[gate*4,tokens*heads*2048] = Array.new(tokens*heads*512) { rng.rand*2-1 }.pack('e*')
   [k,v].each do |addr|
-    row = rng.bytes(256) + [0x2000].pack('v')*8
-    arena[addr*4,row.size*pools*4*kvheads] = row*(pools*4*kvheads)
+    if ENV['BASELINE']
+      rows = Array.new(pools*4*kvheads) { rng.bytes(256) + Array.new(8) { 0x1c00+rng.rand(0x1000) }.pack('v*') }.join
+      arena[addr*4,rows.size] = rows
+    else
+      row = rng.bytes(256) + [0x2000].pack('v')*8
+      arena[addr*4,row.size*pools*4*kvheads] = row*(pools*4*kvheads)
+    end
   end
   arena[last*4,tokens*4] = Array.new(tokens,length-1).pack('L*')
   # Neighbouring tokens select mostly the same pools (CHURN: fraction replaced per token).
@@ -50,6 +57,29 @@ vk.open(words*4,shader.call('qwen4_sparse_qk')) do |ctx,arena|
     current << ((current.max+1) % pools) while current.size < sel_stride
     arena[(selected+t*sel_stride)*4,sel_stride*4] = current.sort.pack('L*')
   end
+  end
+  if (baseline = ENV['BASELINE'])
+    code = File.binread(baseline)
+    vk.check(vk.add_kernel(ctx,code,code.size))
+    outputs = [out,scratch]
+    arena[out*4,tokens*heads*256*4] = "\xff".b*(tokens*heads*256*4)
+    arena[scratch*4,tokens*heads*256*4] = "\x00".b*(tokens*heads*256*4)
+    [3+names.index('qwen4_sparse_dot4'),3+names.size].each_with_index do |id,i|
+      args = [q,k,v,outputs[i],last,selected,gate,heads,kvheads,sel_stride]
+      vk.record_grid(ctx,id,args.pack('L*').ljust(64,"\0"),1,tokens,kvheads)
+    end
+    vk.check(vk.finish(ctx))
+    vk.check(vk.run(ctx))
+    a,b = outputs.map { |o| arena[o*4,tokens*heads*256*4] }
+    unless a == b
+      x,y = a.unpack('e*'),b.unpack('e*')
+      bad = x.each_index.select { |i| x[i] != y[i] }
+      worst = bad.map { |i| (x[i]-y[i]).abs/[x[i].abs,1e-30].max }.max
+      rel = bad.map { |i| (x[i]-y[i]).abs/[x[i].abs,1e-30].max }.sort
+      abort "qwen4_sparse_dot4 differs from #{baseline} in #{bad.size} of #{x.size} outputs (first #{bad.first(4)}, worst relative #{worst}, median #{rel[rel.size/2]})"
+    end
+    puts "qwen4_sparse_dot4: #{tokens*heads*256} outputs identical to #{File.basename(baseline)}"
+    next
   end
   # Run from device-local memory like the model; the mapped arena is host memory.
   vk.check(vk.upload(ctx))

@@ -1,6 +1,7 @@
 #version 460
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_KHR_shader_subgroup_shuffle_relative : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 #include "private_words.glsl"
 // -DRDNA2_KEYS builds qwen4_scores_rdna2: the same per-lane arithmetic, so
 // the scores are bit-identical, but the key loop is unrolled (no dynamic
@@ -42,17 +43,39 @@ void main() {
         for(uint i=tid;i<count*64;i+=gl_WorkGroupSize.x) keys[i/64][i%64]=private_words[p.keys+base*64+i];
 #endif
         barrier();
+#ifdef RDNA2_KEYS
+        // Eight keys at a time: lane l scores key k0+(l^r) into slot r, then a
+        // reduce-scatter over the eight lanes leaves key k0+l in lane l. Each
+        // sum adds the same two values as the shuffle-down tree below, so the
+        // scores are bit-identical, without its idle lanes.
+        for(uint k0=0;k0<count;k0+=8) {
+            precise vec4 part[8];
+            [[unroll]] for(uint r=0;r<8;r++) {
+                uint k=k0+(lane^r);
+                vec4 partial[2];
+                [[unroll]] for(uint side=0;side<2;side++) {
+                    precise vec4 s=vec4(0);
+                    [[unroll]] for(uint j=0;j<4;j++) {
+                        vec2 key=unpackHalf2x16(keys[k][lane*8+j*2+side]);
+                        [[unroll]] for(uint h=0;h<4;h++) s[h]+=fma(key.y,query[side][h][j].y,key.x*query[side][h][j].x);
+                    }
+                    partial[side]=s;
+                }
+                part[r]=partial[0]+partial[1];
+            }
+            [[unroll]] for(uint r=0;r<4;r++) part[r]+=subgroupShuffleXor(part[r|4],4);
+            [[unroll]] for(uint r=0;r<2;r++) part[r]+=subgroupShuffleXor(part[r|2],2);
+            precise vec4 s=part[0]+subgroupShuffleXor(part[1],1);
+            s=max(s,vec4(0));
+            scores[query_row][k0+lane]=((s.x+s.y)+s.z)+s.w;
+        }
+#else
         for(uint k=0;k<count;k++) {
             vec4 partial[2];
             [[unroll]] for(uint side=0;side<2;side++) {
                 precise vec4 s=vec4(0);
-#ifdef RDNA2_KEYS
-                [[unroll]] for(uint j=0;j<4;j++) {
-                    vec2 key=unpackHalf2x16(keys[k][lane*8+j*2+side]);
-#else
                 [[dont_unroll]] for(uint j=0;j<4;j++) {
                     vec2 key=unpackHalf2x16(keys[k][j*16+side*8+lane]);
-#endif
                     [[unroll]] for(uint h=0;h<4;h++) s[h]+=fma(key.y,query[side][h][j].y,key.x*query[side][h][j].x);
                 }
                 partial[side]=s;
@@ -64,6 +87,7 @@ void main() {
                 scores[query_row][k]=((s.x+s.y)+s.z)+s.w;
             }
         }
+#endif
         barrier();
         for(uint i=tid;i<QUERY_ROWS*count;i+=gl_WorkGroupSize.x) {
             uint t=first+i/count,block=base+i%count;

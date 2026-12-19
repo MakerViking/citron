@@ -227,15 +227,25 @@ build/qwen4_gemm_dot4.spv: shaders/qwen4_gemm_dot4.comp shaders/tile_dot.glsl sh
 # RDNA2 (no matrix cores): the panels reduce-scatter their lane sums so each
 # lane finishes one output. Same sums and rounding as the panels above.
 QWEN4_BUTTERFLY = build/qwen4_panel2_butterfly.spv build/qwen4_panel2_pair_butterfly.spv build/qwen4_panel4_butterfly.spv \
-    build/qwen4_panel1_butterfly8.spv build/qwen4_panel1_butterfly16.spv
+    build/qwen4_panel1_butterfly8.spv build/qwen4_panel1_butterfly16.spv build/qwen4_hc_mix_butterfly.spv
 all: $(QWEN4_BUTTERFLY)
 build/qwen4_panel2_butterfly.spv: PANEL_FLAGS = -DBUTTERFLY -DBLOCKS_PER_LANE=2 -DPANEL_ROWS=8 -DPANEL_TOKENS=256 -DSTEP_TOKENS=4
 build/qwen4_panel2_pair_butterfly.spv: PANEL_FLAGS = -DBUTTERFLY -DBLOCKS_PER_LANE=2 -DPANEL_ROWS=2 -DPANEL_TOKENS=128 -DSTEP_TOKENS=8
 build/qwen4_panel4_butterfly.spv: PANEL_FLAGS = -DBUTTERFLY -DBLOCKS_PER_LANE=4 -DPANEL_ROWS=4 -DPANEL_TOKENS=128 -DSTEP_TOKENS=4
 build/qwen4_panel1_butterfly8.spv: PANEL_FLAGS = -DBUTTERFLY -DBLOCKS_PER_LANE=1 -DPANEL_ROWS=4 -DPANEL_TOKENS=64 -DSTEP_TOKENS=2
 build/qwen4_panel1_butterfly16.spv: PANEL_FLAGS = -DBUTTERFLY -DBLOCKS_PER_LANE=1 -DPANEL_ROWS=4 -DPANEL_TOKENS=32 -DSTEP_TOKENS=4
+# The hyperconnection up projection (256 x 4*2048) with the stream mix in its epilogue.
+build/qwen4_hc_mix_butterfly.spv: PANEL_FLAGS = -DBUTTERFLY -DHC_MIX -DBLOCKS_PER_LANE=1 -DPANEL_ROWS=4 -DPANEL_TOKENS=64 -DSTEP_TOKENS=8
 $(QWEN4_BUTTERFLY): shaders/qwen4_panel_prompt.comp shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl | build
 	glslc --target-env=vulkan1.3 -O $(PANEL_FLAGS) $< -o $@
+
+all: build/qwen4_quantize_prompt.spv build/qwen4_silu_quantize_prompt.spv
+
+build/qwen4_quantize_prompt.spv: shaders/qwen4_quantize_prompt.comp | build
+	glslc --target-env=vulkan1.3 -O $< -o $@
+
+build/qwen4_silu_quantize_prompt.spv: shaders/qwen4_quantize_prompt.comp | build
+	glslc --target-env=vulkan1.3 -O -DSILU $< -o $@
 
 all: build/qwen4_half_planes_prompt.spv build/qwen4_transpose_input.spv
 
@@ -276,7 +286,8 @@ WORKSPACE_SHADERS = $(SELECT_STAGES) attention_tile attention_tile_prompt attent
     qwen4_half_planes_prompt qwen4_pool_prompt qwen4_scores_prompt qwen4_scores_rdna2 qwen4_scores_short qwen4_scores_matrix qwen4_cutoff_prompt qwen4_sparse_qk \
     qwen4_sparse_value qwen4_sparse_end qwen4_sparse_matrix qwen4_sparse_gated qwen4_sparse_matrix_end qwen4_sparse_dot4 qwen4_sparse_dot4_split qwen4_mixer_down qwen4_recurrent_pack qwen4_dense_wmma qwen4_backbone_wmma qwen4_hc_wmma qwen4_small_wmma qwen4_routed_wmma $(VERIFY_FFN) qwen4_ffn_input qwen4_ffn_gate qwen4_ffn_down qwen4_norm_decode qwen4_norm_scalar qwen4_delta_scalar \
     qwen4_verify_delta qwen4_delta_commit qwen4_attention_prompt $(VERIFY_TILES) qwen4_expert_prompt qwen4_expert_tile4 qwen4_expert_tile16 \
-    qwen4_mix_q8 qwen4_cutoff qwen4_iq4_matrix_prompt qwen4_q8_matrix_prompt qwen4_routed16_prompt qwen4_projection32_prompt qwen4_projection5_prompt qwen4_panel2_butterfly qwen4_panel2_pair_butterfly qwen4_panel4_butterfly qwen4_panel1_butterfly8 qwen4_panel1_butterfly16
+    qwen4_mix_q8 qwen4_cutoff qwen4_iq4_matrix_prompt qwen4_q8_matrix_prompt qwen4_routed16_prompt qwen4_projection32_prompt qwen4_projection5_prompt qwen4_panel2_butterfly qwen4_panel2_pair_butterfly qwen4_panel4_butterfly qwen4_panel1_butterfly8 qwen4_panel1_butterfly16 qwen4_hc_mix_butterfly \
+    qwen4_quantize_prompt qwen4_silu_quantize_prompt
 all: $(addprefix build/workspace/,$(addsuffix .spv,$(WORKSPACE_SHADERS)))
 
 PROMPT_OPERANDS = qwen4_router_prompt qwen4_router8_prompt qwen4_half_planes_prompt

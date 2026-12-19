@@ -54,6 +54,7 @@ module Citron
       @prefill_combine = {}
       @combined_norm = {}
       @prefill_mix = {}
+      @silu_pack = {}
       @mixer_down_q8 = {}
       @mixer_low = {}
       @recurrent_pack = {}
@@ -202,6 +203,9 @@ module Citron
       if kernel.zero? && args.first == 22 && (mix = @prefill_mix[args[2]])
         return args + [mix.last]
       end
+      if kernel.zero? && args.first == 21 && (packed = @silu_pack[args[3]])
+        return args + [packed]
+      end
       if kernel.zero? && args.first == 31 && (grid = @pool_score_grids[args[1]])
         # Later score windows still read the queries after the first selector writes.
         return args + [grid.last[1]]
@@ -331,8 +335,16 @@ module Citron
       end
       if kernel.zero? && args.first==22 && first.zero? && count%128==0 && (mix=@prefill_mix[args[2]])
         weight,quantized = mix
-        params = [args[1],quantized,args[3],256,weight,0,0,0,0,8192]
-        @prompt_dispatches << [prompt_kernel('qwen4_hc_wmma'),params.pack('L*').ljust(64,"\0"),64,count/128]
+        if @matrix
+          params = [args[1],quantized,args[3],256,weight,0,0,0,0,8192]
+          @prompt_dispatches << [prompt_kernel('qwen4_hc_wmma'),params.pack('L*').ljust(64,"\0"),64,count/128]
+        else
+          # The up projection's butterfly panel finishes the four gates of a
+          # channel in one lane cluster and mixes the streams as op 22 does.
+          params = [args[1],quantized,args[3],256,weight,args[5],0,0,@table_offset,args[4]*args[5]]
+          shader = prompt_kernel('qwen4_hc_mix_butterfly',[TILES.fetch('Q8_0').first|1024,0])
+          @prompt_dispatches << [shader,params.pack('L*').ljust(64,"\0"),args[4]/16,count/64]
+        end
         return
       end
       if first.zero? && count >= 64
@@ -349,6 +361,23 @@ module Citron
           return
         end
         return if kernel == 2 && @stream_prepares.key?(args[7])
+      end
+      if !@matrix && first.zero? && count >= 64
+        # Op 21 and the Q8 packing of its low-rank channels in one dispatch.
+        if kernel.zero? && args.first == 21 && (packed = @silu_pack[args[3]])
+          down,low = args[1],args[3]
+          params = [down,packed,args[4]/32,@strides.fetch(down),@strides.fetch(packed),low,@strides.fetch(low),args[5]]
+          @prompt_dispatches << [prompt_kernel('qwen4_silu_quantize_prompt'),params.pack('L*').ljust(64,"\0"),(args[4]/32+7)/8,count]
+          return
+        end
+        return if kernel == 2 && @silu_pack.key?(args[0])
+        if kernel == 2 && args[1].zero? && args[3].zero? && args[7].zero? &&
+           !@partial_slots.key?(args[0]) && !@partial_slots.key?(args[5])
+          x,qx = args[0],args[5]
+          params = [x,qx,groups,@strides.fetch(x),@strides.fetch(qx)]
+          @prompt_dispatches << [prompt_kernel('qwen4_quantize_prompt'),params.pack('L*').ljust(64,"\0"),(groups+7)/8,count]
+          return
+        end
       end
       if kernel.zero? && args.first == 25 && count >= 32 && count % 8 == 0 && first.zero?
         params = [*args[1,4],groups]
@@ -909,7 +938,8 @@ module Citron
       if !head && rank==256 && streams==4 && @emb==2048 && up[1].type=='Q8_0'
         if @batch >= 128
           low_q = @quantized.fetch(low)
-          @prefill_mix[gates] = [up.first,low_q] if @matrix
+          @prefill_mix[gates] = [up.first,low_q] if @matrix || (@strides.fetch(normalized)==input_width && @strides.fetch(mixed)==@emb)
+          @silu_pack[low] = low_q if !@matrix && rank%32 == 0
           tensor = weight("#{down_name}.weight")[1]
           if tensor.type == 'Q8_0' && tensor.dims == [8192,260]
             @mixer_down_q8[down] = low_q

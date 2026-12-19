@@ -5,6 +5,11 @@
 #ifdef BUTTERFLY
 #extension GL_KHR_shader_subgroup_shuffle : require
 #endif
+#ifdef HC_MIX
+#ifndef BUTTERFLY
+#error "the stream mix epilogue needs the butterfly reduction"
+#endif
+#endif
 layout(local_size_x=128) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(constant_id=0) const uint first_format=40;
@@ -26,12 +31,22 @@ void main() {
     uint first=(linear%gl_NumWorkGroups.y)*PANEL_TOKENS;
     uint width=(first_format&1024u)!=0 ? 8 : (first_format&512u)!=0 ? 16 : 32;
     uint step=128/width,lane=gl_LocalInvocationIndex%width;
+#ifdef HC_MIX
+    // The hyperconnection up projection fused with the stream mix (prompt
+    // op 22): row r of a lane cluster is stream r's gate of one channel.
+    // p.x holds the normalized streams and p.b the stream count.
+    uint emb=p.rows/PANEL_ROWS;
+    uint row0=(linear/gl_NumWorkGroups.y)*step+gl_LocalInvocationIndex/width;
+    uint row_step=emb;
+#else
     uint row0=(linear/gl_NumWorkGroups.y)*PANEL_ROWS*step+gl_LocalInvocationIndex/width;
+    uint row_step=step;
+#endif
     uint blocks=p.cols/32;
     uint fmt=(first_format&255u)-32,uf=second_format-32;
     QuantBlock weights[PANEL_ROWS][BLOCKS_PER_LANE],up[PANEL_ROWS][BLOCKS_PER_LANE];
     [[unroll]] for(uint r=0;r<PANEL_ROWS;r++) [[unroll]] for(uint k=0;k<BLOCKS_PER_LANE;k++) {
-        uint i=min(row0+r*step,p.rows-1)*blocks+lane+k*width;
+        uint i=min(row0+r*row_step,p.rows-1)*blocks+lane+k*width;
         load_quant_block(p.a,fmt,i,weights[r][k]);
         if(second_format!=0) load_quant_block(p.b,uf,i,up[r][k]);
     }
@@ -50,7 +65,15 @@ void main() {
     const uint N=PANEL_ROWS*STEP_TOKENS;
     const uint NBITS=N==4 ? 2 : N==8 ? 3 : N==16 ? 4 : N==32 ? 5 : 6;
     uint mine=bitfieldReverse(lane)>>(32-NBITS);
+#ifdef HC_MIX
+    // Token-major sums: the reduction scatters the tokens and keeps every
+    // stream's gate, which needs STEP_TOKENS == width.
+#define SUM_INDEX(r,m) ((m)*PANEL_ROWS+(r))
+    uint er=0,em=mine/PANEL_ROWS;
+#else
+#define SUM_INDEX(r,m) ((r)*STEP_TOKENS+(m))
     uint er=mine/STEP_TOKENS,em=mine%STEP_TOKENS;
+#endif
     for(uint t=first;t<first+PANEL_TOKENS;t+=STEP_TOKENS) {
         float sums[N],aux_sums[N];
         [[unroll]] for(uint m=0;m<STEP_TOKENS;m++) {
@@ -68,8 +91,8 @@ void main() {
                 }
             }
             [[unroll]] for(uint r=0;r<PANEL_ROWS;r++) {
-                sums[r*STEP_TOKENS+m]=result[r];
-                aux_sums[r*STEP_TOKENS+m]=aux[r];
+                sums[SUM_INDEX(r,m)]=result[r];
+                aux_sums[SUM_INDEX(r,m)]=aux[r];
             }
         }
         uint n=N;
@@ -95,6 +118,16 @@ void main() {
             }
         }
         float value=sums[0];
+#ifdef HC_MIX
+        // The lane holds the four stream gates of token t+em. Prompt op 22:
+        // v+=x*sigmoid(gate) over the streams in order, then v/float(streams).
+        uint token=t+em;
+        float v=0;
+        for(uint h=0;h<p.b;h++)
+            v+=uintBitsToFloat(w[p.x+token*p.rows+h*emb+row0])*(1.0/(1.0+exp(-sums[h])));
+        w[p.outvec+token*emb+row0]=floatBitsToUint(v/float(p.b));
+        continue;
+#endif
         if(second_format!=0) {
             float u=aux_sums[0];
             if(p.inv!=0) {

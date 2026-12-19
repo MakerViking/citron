@@ -653,6 +653,14 @@ module Citron
       unless groups.is_a?(Array)
         return if (@batch%128).zero? && @prefill_mix.key?(args[2])
         first, second = @variants.key(kernel)
+        # Up to 512 output rows give at most 128 workgroups, too few to hide
+        # latency when one workgroup covers every row. One token row per
+        # workgroup (the decode kernel) has the same per-token sums, and these
+        # small weights are re-read from cache.
+        if @batch.between?(2,8) && args[9] <= 512
+          @prompt_dispatches << [kernel,args.pack('L16'),groups,@batch]
+          return
+        end
         if [2,4].include?(@batch) || (@saving_prefix && [3,5,6,7].include?(@batch))
           tile = prompt_kernel("qwen4_verify#{@batch}",[first,second])
           @prompt_dispatches << [tile,args.pack('L16'),groups,1]

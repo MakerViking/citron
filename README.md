@@ -6,6 +6,28 @@ Citron is a Ruby + Vulkan inference engine for Qwen4-35B-A3B (GSQ-RCO-IQ3_XXS), 
 
 The **`rdna2-6900xt`** branch is the default branch.
 
+## At a glance: a 6900 XT at 90–98% of a 7900 XTX
+
+The RX 6900 XT has about half the memory bandwidth of the RX 7900 XTX (512 vs 960 GB/s) and no matrix cores. On upstream's own 64K benchmark it still reaches **82–92% of the 7900 XTX's prompt speed and 90–98% of its decode speed**. The optimization work on this branch accounts for much of that: DFlash2 decode is **23–24% faster** than before the optimization rounds (`8eb66b0`, the complete port), prompt evaluation 9–14% faster and plain decode 7% faster.
+
+| 64K prompt, tokens/s | Before optimization (`8eb66b0`) | Now | Gain from optimization | RX 7900 XTX (upstream) | 6900 XT as % of 7900 XTX |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Prompt eval, English | 3,284 | **3,732** | +14% | 4,537 | 82% |
+| Prompt eval with DFlash2, English | 3,438 | **3,742** | +9% | 4,080 | 92% |
+| Decode, English | 135.4 | **145.4** | +7% | 161.85 | 90% |
+| Decode, Python | 135.9 | **146.1** | +8% | 159.71 | 91% |
+| Decode with DFlash2, English | 149.7 | **183.6** | **+23%** | 202.11 | 91% |
+| Decode with DFlash2, Python | 222.7 | **275.8** | **+24%** | 281.28 | **98%** |
+
+- **Which 7900 XTX run:** the 7900 XTX column is upstream's published 64K run at `e5cbe3f`, the same benchmark run here. Upstream's later `96819db` is faster on English (180.27 tokens/s plain, 234.54 with DFlash2); against that run this card reaches 81% and 78%.
+- **Lossless throughout:** every optimization kept the output byte-identical. Each change had to reproduce the same greedy text with and without the drafter, the same DFlash2 verification rows at every width, and the same image output before it was merged. Sampling with the drafter keeps exactly the target's distribution.
+- **Sampling with the drafter** (chat and high-temperature settings over English, code and Python 4K prompts): 196 → 239 tokens/s (+22%) since `8eb66b0`. Part of that is the [adaptive sampling window](#what-changed-from-upstream), which alone makes English chat 23% faster.
+- **Prompt processing at 16K:** 2,824 tokens/s in the first working version of the port, now about 3,970 (+40%).
+- **Predictable output** (counting from 1 to 600): 511 tokens/s with DFlash2, 3.4× the plain rate of 149, with 7.5 of 8 drafted tokens accepted per round.
+- **Same machine, before Citron:** llama.cpp (Vulkan, UD-Q3_K_XL, 6 MoE layers on the CPU) decoded at about 44 tokens/s with a 32K context. Citron decodes 3.3× faster without the drafter and 4–6× faster with it, with about 168K tokens of context (display on the integrated GPU, drafter and vision projector loaded).
+
+How it got there: [RDNA2 kernels](#what-changed-from-upstream) replace the WMMA paths, then two rounds of byte-identical kernel work ([kernel round](#what-changed-from-upstream), [kernel round 2](#what-changed-from-upstream)) and lossless DFlash2 sampling. The full tables are under [Compared with upstream on the RX 7900 XTX](#compared-with-upstream-on-the-rx-7900-xtx).
+
 ## Results on the RX 6900 XT
 
 These figures come from a 16K-token prompt with greedy decoding and prefill batch 1024.

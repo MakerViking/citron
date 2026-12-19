@@ -1,0 +1,34 @@
+#version 460
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+// Q8 packing of prompt rows with prepare.comp's arithmetic (no addend, norm
+// or inverse scale): a 32-lane cluster packs one block, eight per workgroup
+// instead of one, so a row of 2048 values needs 8 workgroups rather than 64.
+// With SILU it first applies prompt op 21 to the low-rank hyperconnection
+// channels, silu(x/float(divisor)), and also stores those values.
+layout(local_size_x=256) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform Params { uint x,qx,blocks,x_stride,q_stride,y,y_stride,divisor; } p;
+
+#ifdef SILU
+float sigmoid(float x) { return 1.0 / (1.0 + exp(-x)); }
+float silu(float x) { return x * sigmoid(x); }
+#endif
+
+void main() {
+    uint lane=gl_LocalInvocationIndex%32,block=gl_WorkGroupID.x*8+gl_LocalInvocationIndex/32,token=gl_WorkGroupID.y;
+    if(block>=p.blocks) return;
+    float val=uintBitsToFloat(w[p.x+token*p.x_stride+32*block+lane]);
+#ifdef SILU
+    val=silu(val/float(p.divisor));
+    w[p.y+token*p.y_stride+32*block+lane]=floatBitsToUint(val);
+#endif
+    float scale=subgroupClusteredMax(abs(val),32)/127.0;
+    int code=scale==0 ? 0 : int(roundEven(val/scale));
+    int total=subgroupClusteredAdd(code,32);
+    uint dst=p.qx+token*p.q_stride+10*block;
+    if(lane==0) { w[dst]=floatBitsToUint(scale); w[dst+9]=uint(total); }
+    uint bits=uint(code)&255;
+    uint packed=bits|(subgroupShuffleXor(bits,1)<<8)|(subgroupShuffleXor(bits,2)<<16)|(subgroupShuffleXor(bits,3)<<24);
+    if(lane%4==0) w[dst+1+lane/4]=packed;
+}

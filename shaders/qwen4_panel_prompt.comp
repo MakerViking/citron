@@ -5,12 +5,52 @@
 #ifdef BUTTERFLY
 #extension GL_KHR_shader_subgroup_shuffle : require
 #endif
+#ifdef HC_MIX
+#ifndef BUTTERFLY
+#error "the stream mix epilogue needs the butterfly reduction"
+#endif
+#endif
 layout(local_size_x=128) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(constant_id=0) const uint first_format=40;
 layout(constant_id=1) const uint second_format=0;
 layout(push_constant) uniform Params { uint x,qx,outvec,cols,a,b,residual,inv,tables,rows; } p;
 #include "tile_dot.glsl"
+
+#ifdef BUTTERFLY
+// One Q8 activation block, loaded once for all rows of the panel: scale, 32
+// codes and (for Q4_K/Q5_K) the code sum.
+struct Activation { float scale; uint codes[8]; int sum; };
+
+bool needs_sum(uint fmt) { return fmt==G_Q4 || fmt==G_Q5; }
+
+Activation load_activation(uint q) {
+    Activation x;
+    x.scale=uintBitsToFloat(w[q]);
+    [[unroll]] for(uint j=0;j<8;j++) x.codes[j]=w[q+1+j];
+    x.sum=needs_sum((first_format&255u)-32) || (second_format!=0 && needs_sum(second_format-32)) ? int(w[q+9]) : 0;
+    return x;
+}
+
+// quant_dot on a preloaded activation. Integer sums are exact in any order,
+// so formats that only consume the block total take one accumulation chain.
+float panel_dot(QuantBlock block,uint fmt,Activation x) {
+    bool total_only=fmt==G_Q8 || fmt==G_IQ4XS || fmt==G_Q4 || fmt==G_Q5 || fmt==G_IQ3S || fmt==G_IQ3XXS;
+    ivec2 sums=ivec2(0),xsums=ivec2(0);
+    if(total_only) {
+        [[unroll]] for(uint j=0;j<8;j++) sums.x+=dotPacked4x8EXT(int(block.codes[j]),int(x.codes[j]));
+    } else {
+        [[unroll]] for(uint h=0;h<2;h++) {
+            [[unroll]] for(uint j=0;j<4;j++) {
+                int v=int(x.codes[4*h+j]);
+                sums[h]+=dotPacked4x8EXT(int(block.codes[4*h+j]),v);
+                if(fmt==G_Q2) xsums[h]+=dotPacked4x8EXT(0x01010101,v);
+            }
+        }
+    }
+    return finish_quant_dot(block,fmt,x.scale,sums,xsums,needs_sum(fmt) ? x.sum : 0);
+}
+#endif
 
 float reduce_dot(float v,uint width) {
     if(width==8) return subgroupClusteredAdd(v,8);
@@ -26,12 +66,23 @@ void main() {
     uint first=(linear%gl_NumWorkGroups.y)*PANEL_TOKENS;
     uint width=(first_format&1024u)!=0 ? 8 : (first_format&512u)!=0 ? 16 : 32;
     uint step=128/width,lane=gl_LocalInvocationIndex%width;
+#ifdef HC_MIX
+    // The hyperconnection up projection fused with the stream mix (prompt
+    // op 22): row r of a lane cluster is stream r's gate of one channel.
+    // p.x holds the residual streams, p.b the stream count, p.residual the
+    // RMS norm weight and p.inv each stream's inverse RMS.
+    uint emb=p.rows/PANEL_ROWS;
+    uint row0=(linear/gl_NumWorkGroups.y)*step+gl_LocalInvocationIndex/width;
+#define ROW_STEP emb
+#else
     uint row0=(linear/gl_NumWorkGroups.y)*PANEL_ROWS*step+gl_LocalInvocationIndex/width;
+#define ROW_STEP step
+#endif
     uint blocks=p.cols/32;
     uint fmt=(first_format&255u)-32,uf=second_format-32;
     QuantBlock weights[PANEL_ROWS][BLOCKS_PER_LANE],up[PANEL_ROWS][BLOCKS_PER_LANE];
     [[unroll]] for(uint r=0;r<PANEL_ROWS;r++) [[unroll]] for(uint k=0;k<BLOCKS_PER_LANE;k++) {
-        uint i=min(row0+r*step,p.rows-1)*blocks+lane+k*width;
+        uint i=min(row0+r*ROW_STEP,p.rows-1)*blocks+lane+k*width;
         load_quant_block(p.a,fmt,i,weights[r][k]);
         if(second_format!=0) load_quant_block(p.b,uf,i,up[r][k]);
     }
@@ -50,7 +101,17 @@ void main() {
     const uint N=PANEL_ROWS*STEP_TOKENS;
     const uint NBITS=N==4 ? 2 : N==8 ? 3 : N==16 ? 4 : N==32 ? 5 : 6;
     uint mine=bitfieldReverse(lane)>>(32-NBITS);
+#ifdef HC_MIX
+    // Token-major sums: the reduction scatters the tokens and keeps every
+    // stream's gate, which needs STEP_TOKENS == width.
+#define SUM_INDEX(r,m) ((m)*PANEL_ROWS+(r))
+    uint er=0,em=mine/PANEL_ROWS;
+    float norm[PANEL_ROWS];
+    [[unroll]] for(uint r=0;r<PANEL_ROWS;r++) norm[r]=uintBitsToFloat(private_words[p.residual+r*emb+row0]);
+#else
+#define SUM_INDEX(r,m) ((r)*STEP_TOKENS+(m))
     uint er=mine/STEP_TOKENS,em=mine%STEP_TOKENS;
+#endif
     for(uint t=first;t<first+PANEL_TOKENS;t+=STEP_TOKENS) {
         float sums[N],aux_sums[N];
         [[unroll]] for(uint m=0;m<STEP_TOKENS;m++) {
@@ -60,16 +121,15 @@ void main() {
                 aux[r]=0;
             }
             [[unroll]] for(uint k=0;k<BLOCKS_PER_LANE;k++) {
-                uint q=p.qx+((t+m)*blocks+lane+k*width)*10;
-                float scale=uintBitsToFloat(w[q]);
+                Activation x=load_activation(p.qx+((t+m)*blocks+lane+k*width)*10);
                 [[unroll]] for(uint r=0;r<PANEL_ROWS;r++) {
-                    result[r]+=quant_dot(weights[r][k],fmt,q,scale);
-                    if(second_format!=0) aux[r]+=quant_dot(up[r][k],uf,q,scale);
+                    result[r]+=panel_dot(weights[r][k],fmt,x);
+                    if(second_format!=0) aux[r]+=panel_dot(up[r][k],uf,x);
                 }
             }
             [[unroll]] for(uint r=0;r<PANEL_ROWS;r++) {
-                sums[r*STEP_TOKENS+m]=result[r];
-                aux_sums[r*STEP_TOKENS+m]=aux[r];
+                sums[SUM_INDEX(r,m)]=result[r];
+                aux_sums[SUM_INDEX(r,m)]=aux[r];
             }
         }
         uint n=N;
@@ -95,6 +155,19 @@ void main() {
             }
         }
         float value=sums[0];
+#ifdef HC_MIX
+        // The lane holds the four stream gates of token t+em. Prompt op 22:
+        // v+=x*sigmoid(gate) over the streams in order, then v/float(streams),
+        // with x=residual*inv*norm as qwen4_combine_norm rounds it.
+        uint token=t+em;
+        float v=0;
+        for(uint h=0;h<p.b;h++) {
+            float x=uintBitsToFloat(w[p.x+token*p.rows+h*emb+row0])*uintBitsToFloat(w[p.inv+token*p.b+h])*norm[h];
+            v+=x*(1.0/(1.0+exp(-sums[h])));
+        }
+        w[p.outvec+token*emb+row0]=floatBitsToUint(v/float(p.b));
+        continue;
+#endif
         if(second_format!=0) {
             float u=aux_sums[0];
             if(p.inv!=0) {

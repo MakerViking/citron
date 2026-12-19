@@ -1,0 +1,36 @@
+#version 460
+// Prompt op 28 (the PLE convolution) for all prompt positions at once. Each
+// output reads the inputs 9, 6 and 3 positions back from the prompt rows or,
+// before the first row, from the state, and evaluates op 28's expression.
+// Phase 1 then shifts the state as op 28's serial updates leave it.
+layout(local_size_x=64) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform Params {
+    uint x,gated,normalized,weight,history,y,width,x_stride,gated_stride,normalized_stride,y_stride,count,phase;
+} p;
+
+float readf(uint at) { return uintBitsToFloat(w[at]); }
+float sigmoid(float x) { return 1.0 / (1.0 + exp(-x)); }
+float silu(float x) { return x * sigmoid(x); }
+
+// Input `back` positions before prompt row t, from the rows or the state.
+float earlier(uint idx,uint t,uint back) {
+    return t>=back ? readf(p.normalized+(t-back)*p.normalized_stride+idx) : readf(p.history+idx*9+9+t-back);
+}
+
+void main() {
+    uint idx=gl_GlobalInvocationID.x,t=gl_WorkGroupID.y;
+    if(idx>=p.width) return;
+    if(p.phase==1) {
+        uint hist=p.history+idx*9;
+        for(uint i=0;i<9;i++) {
+            uint s=p.count+i;
+            w[hist+i]=s<9 ? w[hist+s] : w[p.normalized+(s-9)*p.normalized_stride+idx];
+        }
+        return;
+    }
+    vec2 w0=unpackHalf2x16(w[p.weight+2*idx]), w1=unpackHalf2x16(w[p.weight+2*idx+1]);
+    float cur=readf(p.normalized+t*p.normalized_stride+idx);
+    float conv=dot(w0,vec2(earlier(idx,t,9),earlier(idx,t,6)))+dot(w1,vec2(earlier(idx,t,3),cur));
+    w[p.y+t*p.y_stride+idx]=floatBitsToUint(readf(p.x+t*p.x_stride+idx)+(readf(p.gated+t*p.gated_stride+idx)+silu(conv)));
+}

@@ -396,6 +396,10 @@ module Citron
       if kernel.zero? && args.first == 25 && count >= 32 && count % 8 == 0 && first.zero?
         params = [*args[1,4],groups]
         wide = count >= 64 && (groups % 8).zero?
+        if wide && !@matrix && (groups % 16).zero?
+          @prompt_dispatches << [prompt_kernel('qwen4_router16_prompt'),params.pack('L*').ljust(64,"\0"),groups/16,count/8]
+          return
+        end
         shader = wide ? 'qwen4_router8_prompt' : 'qwen4_router_prompt'
         @prompt_dispatches << [prompt_kernel(shader),params.pack('L*').ljust(64,"\0"),wide ? groups/8 : groups,count/8]
         return

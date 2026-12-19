@@ -547,12 +547,13 @@ module Citron
       decode_move(q, [q,k,v,*indexer,ropes[0],ropes[1],caches[1],ropes[2],ring,caches[0]], unjoined, scope: :both)
     end
 
-    # Verification rows run the attention inputs in decode's phases.
+    # Verification rows run the attention inputs in decode's phases. With the
+    # FFN split they keep the generic order, where these ops read each other.
     prepend(Module.new do
       private def prompt_op(kernel, groups, args, first, count)
         start = @prompt_dispatches.size
         super
-        return unless verify_rows? && kernel.zero?
+        return unless verify_rows? && !@split_ffn && kernel.zero?
         @unjoined_rows ||= decode_moves(rows: true).flat_map { |_,_,unjoined,_| unjoined }.to_h { |op| [op[2].object_id,true] }
         @prompt_dispatches[start..].each { |op| op[4] = :independent } if @unjoined_rows[args.object_id]
       end

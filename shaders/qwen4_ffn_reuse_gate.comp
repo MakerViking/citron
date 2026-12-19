@@ -3,7 +3,7 @@
 #extension GL_EXT_integer_dot_product : require
 #extension GL_KHR_shader_subgroup_clustered : require
 #extension GL_KHR_shader_subgroup_shuffle : require
-layout(local_size_x=512) in;
+layout(local_size_x=256) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(constant_id=0) const uint routed_format=50;
 layout(constant_id=1) const uint shared_format=40;
@@ -36,7 +36,7 @@ void main() {
     uint mask=w[p.logits+257*owner+slot];
     if(mask==0) return;
     uint thread=gl_LocalInvocationIndex, lane=thread%32;
-    for(uint j=thread/32;j<32;j+=16) {
+    for(uint j=thread/32;j<32;j+=8) {
         if(slot==8) project(shared_format-32,p.shared_gate,p.shared_up,32*chunk+j,j,lane,mask);
         else {
             uint id=w[p.ids+8*owner+slot];

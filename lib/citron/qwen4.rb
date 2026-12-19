@@ -1021,7 +1021,7 @@ module Citron
         gates = [input_q,hidden_q,ids,gate.first,up.first,expert_stride(gate[1]),expert_stride(up[1]),sg.first,su.first,@emb,@table_offset,logits,routing]
         out = [hidden_q,ids,routing,logits+256,down.first,expert_stride(down[1]),sd.first,512,@table_offset,residual,injection,output,@emb,injection_stride]
         verify = @saving_prefix && rows >= 2
-        stages = [verify ? [prompt_kernel('qwen4_ffn_verify_input',[0,0]),257+@emb/32,route+[rows],(rows+3)/4] :
+        stages = [verify ? [prompt_kernel('qwen4_ffn_verify_input',[0,0]),257+@emb/32,route+[rows],(rows+7)/8] :
                            [prompt_kernel('qwen4_ffn_input'),257+@emb/64,route]]
         if verify && rows >= 4
           stages << [prompt_kernel('qwen4_ffn_plan'),1,[logits,ids,routing,rows],1]

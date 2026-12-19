@@ -1,11 +1,16 @@
 #version 460
 #extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_clustered : require
 #extension GL_EXT_control_flow_attributes : require
-layout(local_size_x=128) in;
+// One workgroup per value head, which then prepares the head's output for
+// ssm_out as qwen4_ssm_gate_q8 does (head RMS norm, sigmoid gate, Q8).
+layout(local_size_x=1024) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(push_constant) uniform Params {
-    uint op, input_at, alpha, beta, dt_bias, decay_weight, state, result, unused0, unused1, width, key_heads, eps;
+    uint op, input_at, alpha, beta, dt_bias, decay_weight, state, result, norm_weight, gate, width, key_heads, eps, gated, qx, norm_eps;
 } p;
+shared float core[128];
+shared float scratch[64];
 
 float readf(uint i) { return uintBitsToFloat(w[i]); }
 
@@ -66,5 +71,39 @@ void main() {
         w[dest]=floatBitsToUint(s0[i]); w[dest+32]=floatBitsToUint(s1[i]);
         w[dest+64]=floatBitsToUint(s2[i]); w[dest+96]=floatBitsToUint(s3[i]);
         if(lane==0) w[p.result+row+i]=floatBitsToUint(outval[i]);
+    }
+    if(p.qx==0) return;
+    if(lane==0) [[unroll]] for(uint i=0;i<4;i++) core[row%128+i]=outval[i];
+    barrier();
+    // qwen4_ssm_gate_q8 on the first 64 invocations, operation for operation.
+    uint t=gl_LocalInvocationIndex;
+    float ss=0;
+    if(t<64) {
+        for(uint c=t;c<p.width;c+=64) { float x=core[c]; ss += x*x; }
+        scratch[t]=ss;
+    }
+    // wave_sum64.glsl's QWEN4 tree: lanes 32 apart, then halve in 32 lanes.
+    barrier();
+    if(t>=64) return;
+    float total=scratch[t%32]+scratch[32+t%32];
+    total+=subgroupShuffleXor(total,16);
+    total+=subgroupShuffleXor(total,8);
+    total+=subgroupShuffleXor(total,4);
+    total+=subgroupShuffleXor(total,2);
+    total+=subgroupShuffleXor(total,1);
+    float inv=inversesqrt(total/float(p.width)+uintBitsToFloat(p.norm_eps));
+    float values[2]=float[2](core[t],core[t+64]);
+    [[unroll]] for(uint k=0;k<2;k++) {
+        uint c=t+64*k, i=head*128+c;
+        float normalized=values[k]*inv*uintBitsToFloat(w[p.norm_weight+c]);
+        float v=(1.0/(1.0+exp(-uintBitsToFloat(w[p.gate+i]))))*normalized;
+        w[p.gated+i]=floatBitsToUint(v);
+        float scale=subgroupClusteredMax(abs(v),32)/127.0;
+        int code=scale==0 ? 0 : int(roundEven(v/scale));
+        int codes=subgroupClusteredAdd(code,32);
+        uint dst=p.qx+10*(i/32), bits=uint(code)&255;
+        uint packed=bits|(subgroupShuffleXor(bits,1)<<8)|(subgroupShuffleXor(bits,2)<<16)|(subgroupShuffleXor(bits,3)<<24);
+        if(t%32==0) { w[dst]=floatBitsToUint(scale); w[dst+9]=uint(codes); }
+        if(t%4==0) w[dst+1+t%32/4]=packed;
     }
 }

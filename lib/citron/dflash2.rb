@@ -16,6 +16,9 @@ module Citron
       RDNA2_RELATIVE_COST = [1.0,1.08,1.19,1.28,1.39,1.50,1.60,1.68].freeze
       attr_reader :shortened, :lengthened
 
+      # Policy state for CITRON_WINDOW_TRACE.
+      def trace_state = {unit: @unit, cost: @cost&.dup, hits: @hits.map { |v| v.round(3) }, seen: @seen.map { |v| v.round(3) }}
+
       def initialize(relative_cost = Compute.matrix? ? RELATIVE_COST : RDNA2_RELATIVE_COST)
         @relative_cost = relative_cost
         @hits = Array.new(8,0.0)
@@ -282,6 +285,18 @@ module Citron
       end
 
       def acceptance(bin) = (@hits[bin]+PRIOR_WEIGHT*PRIOR[bin])/(@seen[bin]+PRIOR_WEIGHT)
+
+      public
+
+      def trace_state = {draft_tokens: @draft_tokens, draft_cost: @draft_cost, bin: @bin}
+    end
+
+    # CITRON_WINDOW_TRACE=PATH writes one JSON line per round (opt-in diagnostics).
+    def self.trace
+      return @trace if defined?(@trace)
+      path = ENV['CITRON_WINDOW_TRACE']
+      require 'json' if path
+      @trace = path && File.open(path,'w').tap { |f| f.sync = true }
     end
 
     def self.decode(v, handle, vocab, anchor, limit, capacity, width, sampling, rng, draft_rng, confidence, adaptive, lookup: nil)
@@ -337,10 +352,16 @@ module Citron
         v.commit(1+good,defer:true)
         handle.inject(pos,1+good,defer:true)
         elapsed[:commit] += Process.clock_gettime(Process::CLOCK_MONOTONIC)-t
+        round_seconds = Process.clock_gettime(Process::CLOCK_MONOTONIC)-round_start if adaptive
+        if (tr = DFlash2.trace)
+          tr.puts JSON.generate({pos: pos, anchor: anchor, kind: copied ? 'lookup' : 'draft', n: proposals.size, good: good,
+            ids: copied || @trace_drafted, conf: copied ? nil : @trace_conf, sec: round_seconds, next: next_id,
+            window: adaptive&.trace_state, lookup: lookup&.trace_state})
+        end
         if copied
           lookup.observe(proposals.size,good)
         else
-          adaptive.observe(good,Process.clock_gettime(Process::CLOCK_MONOTONIC)-round_start) if adaptive
+          adaptive.observe(good,round_seconds) if adaptive
           lookup&.observe_draft(proposals.size,good)
         end
         rounds += 1
@@ -384,6 +405,7 @@ module Citron
         sampling = sampling.after_token(id)
       end
       return proposals if sampled || !adaptive
+      @trace_drafted, @trace_conf = proposals.map(&:first), confidences if trace
       proposals.first(adaptive.choose(confidences,min_confidence))
     end
 

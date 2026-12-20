@@ -9,10 +9,14 @@ module Citron
   # interval covers it, so results are unchanged. At 64K this saves 0.16 ms
   # of GPU time per decode token. 0.5 MB and 1 MB per weight saved less, and
   # 1.5 MB or more saved nothing. The DFlash2 forecast gained nothing.
+  # Weights under MIN_BYTES (norm vectors, biases) get no grid: at 64K
+  # skipping them saves 0.02 ms per token, while skipping weights of 16 to
+  # 256 KB saves less. Fewer than GROUPS workgroups per grid was slower.
   # CITRON_PREFETCH=0 disables it; CITRON_PREFETCH=N sets the bytes per weight.
   module Prefetch
     BYTES = 750_000
     GROUPS = 160
+    MIN_BYTES = 16_384
 
     def self.bytes
       @bytes ||= parse(ENV['CITRON_PREFETCH'])
@@ -34,9 +38,11 @@ module Citron
     # ops: [[operand words], independent] per dispatch in recording order.
     # sizes: words of each prefetchable weight, by its offset in words.
     # Returns the ranges [offset, words] to read at the first dispatch of
-    # each barrier interval: the weights that the following interval reads.
+    # each barrier interval: the weights of at least MIN_BYTES that the
+    # following interval reads.
     def self.plan(ops, sizes)
       cap = bytes/4
+      sizes = sizes.select { |_,words| words*4 >= MIN_BYTES }
       intervals = [[]]
       ops.each_with_index do |(_,independent),i|
         intervals.last << i

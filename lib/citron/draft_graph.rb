@@ -186,9 +186,12 @@ module Citron
       @host[@params*4,16] = [pos,@width,@first,anchor].pack('L4')
       @embedding.gather([anchor]) { |bytes| @host.pointer(@input*4,bytes) }
       Compute.trace_mark(31) if Compute::TRACE
-      if (follow = behind&.take_deferred_restore)
-        Compute.check(Compute.run_draft_follow(@ctx,@pending_injection || 0,*follow))
-        @pending_injection = nil
+      if (follow = behind&.deferred_restore)
+        # Each pending piece is dropped only once its submission is queued.
+        status = Compute.run_draft_follow(@ctx,@pending_injection || 0,*follow) do |stage|
+          stage.zero? ? @pending_injection = nil : behind.restore_queued
+        end
+        Compute.check(status)
       elsif @pending_injection
         Compute.check(Compute.run_draft(@ctx,@pending_injection))
         @pending_injection = nil

@@ -212,13 +212,18 @@ static VALUE r_run_draft(VALUE self, VALUE ctx, VALUE mode) {
 }
 
 // The drafter, then count target groups in mode (queued, not waited for).
+// The block gets stage 0 once the drafter is queued and stage 1 once the
+// groups are.
 static VALUE r_run_draft_follow(VALUE self, VALUE ctx, VALUE inject, VALUE array, VALUE count, VALUE mode) {
     unsigned n = chain_count(array, count);
     VALUE storage;
     Compute **items = RB_ALLOCV_N(Compute *, storage, n);
     chain(array, items, n);
-    int status = citron_run_draft_follow(gpu(ctx), NUM2UINT(inject), items, n, NUM2UINT(mode));
+    int block = rb_block_given_p(), state = 0;
+    int status = citron_run_draft_follow(gpu(ctx), NUM2UINT(inject), items, n, NUM2UINT(mode),
+                                         block ? host_work : NULL, &state);
     RB_ALLOCV_END(storage);
+    if (state) rb_jump_tag(state);
     return INT2NUM(status);
 }
 

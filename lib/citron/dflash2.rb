@@ -327,7 +327,7 @@ module Citron
           proposals = copied.map { |id| [id,{id=>1.0}] }
         else
           # The verifier's deferred restore runs behind the forecast.
-          behind = v if v.respond_to?(:take_deferred_restore)
+          behind = v if v.respond_to?(:restore_queued)
           proposals = DFlash2.propose(handle,pos,anchor,width,sampling,draft_rng,confidence,adaptive,behind:behind)
         end
         elapsed[:inject_and_draft] += Process.clock_gettime(Process::CLOCK_MONOTONIC)-t

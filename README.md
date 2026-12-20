@@ -6,20 +6,20 @@ Citron is a Ruby + Vulkan inference engine for Qwen4-35B-A3B (GSQ-RCO-IQ3_XXS), 
 
 The **`rdna2-6900xt`** branch is the default branch.
 
-## At a glance: a 6900 XT at 79–91% of a 7900 XTX
+## At a glance: a 6900 XT at 80–92% of a 7900 XTX
 
-The RX 6900 XT has about half the memory bandwidth of the RX 7900 XTX (512 vs 960 GB/s) and no matrix cores. On upstream's own 64K benchmark it still reaches **84% of the 7900 XTX's prompt speed and 79–91% of its decode speed**, measured against upstream's latest published run. The optimization work on this branch accounts for much of that: DFlash2 decode is **23–24% faster** than before the optimization rounds (`8eb66b0`, the complete port), prompt evaluation 12–17% faster and plain decode 7% faster. Replies that copy text from the context (file edits and tool calls in agent sessions) decode another 15–38% faster since round 3.
+The RX 6900 XT has about half the memory bandwidth of the RX 7900 XTX (512 vs 960 GB/s) and no matrix cores. On upstream's own 64K benchmark it still reaches **85% of the 7900 XTX's prompt speed and 80–92% of its decode speed**, measured against upstream's latest published run. The optimization work on this branch accounts for much of that: DFlash2 decode is **24–25% faster** than before the optimization rounds (`8eb66b0`, the complete port), prompt evaluation 13–18% faster and plain decode 5–6% faster. Replies that copy text from the context (file edits and tool calls in agent sessions) decode another 15–38% faster since round 3.
 
 | 64K prompt, tokens/s | Before optimization (`8eb66b0`) | Now | Gain from optimization | RX 7900 XTX (upstream `595609a`) | 6900 XT as % of 7900 XTX |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Prompt eval, English | 3,284 | **3,849** | +17% | 4,568 | 84% |
-| Prompt eval with DFlash2, English | 3,438 | **3,843** | +12% | 4,566 | 84% |
-| Decode, English | 135.4 | **145.4** | +7% | 178.02 | 82% |
-| Decode, Python | 135.9 | **146.1** | +8% | 170.48 | 86% |
-| Decode with DFlash2, English | 149.7 | **183.6** | **+23%** | 232.34 | 79% |
-| Decode with DFlash2, Python | 222.7 | **275.8** | **+24%** | 304.16 | **91%** |
+| Prompt eval, English | 3,284 | **3,877** | +18% | 4,568 | 85% |
+| Prompt eval with DFlash2, English | 3,438 | **3,875** | +13% | 4,566 | 85% |
+| Decode, English | 135.4 | **143.1** | +6% | 178.02 | 80% |
+| Decode, Python | 135.9 | **143.0** | +5% | 170.48 | 84% |
+| Decode with DFlash2, English | 149.7 | **185.5** | **+24%** | 232.34 | 80% |
+| Decode with DFlash2, Python | 222.7 | **278.6** | **+25%** | 304.16 | **92%** |
 
-- **Which 7900 XTX run:** the 7900 XTX column is upstream's latest published run (`595609a`): the same 65,024-token prompts, in upstream's default 256K window, which does not fit on a 16 GiB card (this card runs them in a 65,536-token context). Against upstream's earlier `e5cbe3f` run, which used that same 65,536-token context, this card reached 90–98% of the decode speed. Upstream's commits up to `ad5f81d` are merged (December 20, [below](#what-changed-from-upstream)); the merge left every output byte-identical and these rates within 2%.
+- **Which runs:** "Now" is the median of three runs of `8818360` (round 3 plus the upstream merge) on a quiet host (other processes used about 2.5 CPU cores). The 7900 XTX column is upstream's latest published run (`595609a`): the same 65,024-token prompts, in upstream's default 256K window, which does not fit on a 16 GiB card (this card runs them in a 65,536-token context). Against upstream's earlier `e5cbe3f` run, which used that same 65,536-token context, this card reached 90–98% of the decode speed. Upstream's commits up to `ad5f81d` are merged (December 20, [below](#what-changed-from-upstream)); the merge left every output byte-identical.
 - **Lossless throughout:** every optimization kept the output byte-identical. Each change had to reproduce the same greedy text with and without the drafter, the same DFlash2 verification rows at every width, and the same image output before it was merged. Sampling with the drafter keeps exactly the target's distribution.
 - **Sampling with the drafter** (chat and high-temperature settings over English, code and Python 4K prompts): 196 → 239 tokens/s (+22%) since `8eb66b0`. Part of that is the [adaptive sampling window](#what-changed-from-upstream), which alone makes English chat 23% faster.
 - **Prompt processing at 16K:** 2,824 tokens/s in the first working version of the port, now about 3,970 (+40%).
@@ -51,18 +51,20 @@ These figures come from a 16K-token prompt with greedy decoding and prefill batc
 
 ### Compared with upstream on the RX 7900 XTX
 
-Same benchmark as upstream's 64K table in [benchmark.md](benchmark.md#q4-and-iq3-against-llamacpp-and-strata-at-64k): Strata's frozen 65,024-token trial-zero prompts, a 65,536-token context, IQ3_XXS GSQ-RCO, greedy, 256 output tokens, `bin/citron-bench ordinary|dflash`. Each cell is **prompt eval / decode** in tokens/s, one run each. The 6900 XT runs were taken while other processes used under 3.5 CPU cores.
+Same benchmark as upstream's 64K table in [benchmark.md](benchmark.md#q4-and-iq3-against-llamacpp-and-strata-at-64k): Strata's frozen 65,024-token trial-zero prompts, a 65,536-token context, IQ3_XXS GSQ-RCO, greedy, 256 output tokens, `bin/citron-bench ordinary|dflash`. Each cell is **prompt eval / decode** in tokens/s, one run each unless noted. The 6900 XT runs were taken while other processes used under 3.5 CPU cores.
 
-| Prompt | DFlash2 | RX 6900 XT, `8eb66b0` | RX 6900 XT, after the kernel round | RX 6900 XT, after kernel round 2 | RX 7900 XTX (upstream `e5cbe3f`) | RX 7900 XTX (upstream `595609a`, 256K window) | 6900 XT now as % of `595609a` |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| English | Off | 3,284 / 135.4 | 3,543 / 136.1 | 3,732 / 145.4 | 4,537 / 161.85 | 4,568 / 178.02 | 82% / 82% |
-| English | On | 3,438 / 149.7 | 3,537 / 173.0 | 3,742 / **183.6** | 4,080 / 202.11 | 4,566 / 232.34 | 82% / 79% |
-| Python | Off | 3,418 / 135.9 | 3,541 / 138.3 | 3,748 / 146.1 | 4,512 / 159.71 | 4,571 / 170.48 | 82% / 86% |
-| Python | On | 3,447 / 222.7 | 3,545 / 253.6 | 3,738 / **275.8** | 4,065 / 281.28 | 4,567 / 304.16 | 82% / 91% |
+| Prompt | DFlash2 | RX 6900 XT, `8eb66b0` | RX 6900 XT, after the kernel round | RX 6900 XT, after kernel round 2 | RX 6900 XT, now (`8818360`, median of 3) | RX 7900 XTX (upstream `e5cbe3f`) | RX 7900 XTX (upstream `595609a`, 256K window) | 6900 XT now as % of `595609a` |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| English | Off | 3,284 / 135.4 | 3,543 / 136.1 | 3,732 / 145.4 | 3,877 / 143.1 | 4,537 / 161.85 | 4,568 / 178.02 | 85% / 80% |
+| English | On | 3,438 / 149.7 | 3,537 / 173.0 | 3,742 / 183.6 | 3,875 / **185.5** | 4,080 / 202.11 | 4,566 / 232.34 | 85% / 80% |
+| Python | Off | 3,418 / 135.9 | 3,541 / 138.3 | 3,748 / 146.1 | 3,872 / 143.0 | 4,512 / 159.71 | 4,571 / 170.48 | 85% / 84% |
+| Python | On | 3,447 / 222.7 | 3,545 / 253.6 | 3,738 / 275.8 | 3,870 / **278.6** | 4,065 / 281.28 | 4,567 / 304.16 | 85% / 92% |
 
 Both kernel rounds (below) left every output byte-identical: all runs reproduce the `8eb66b0` text exactly. The kernel round 2 column is the mean of two runs, interleaved with two runs of the previous tree, which gave 3,512 / 136.9, 3,524 / 171.6, 3,525 / 138.4 and 3,524 / 257.9.
 
 Round 3 (December 20) raises prompt eval on these prompts to 3,849 / 3,843 tok/s on English (off / on) and 3,843 / 3,850 on Python, 84% of `595609a`; decode is unchanged within noise and every output is again identical. These are means of two `bin/citron` runs interleaved with two runs of the kernel round 2 tree (3,714–3,737 tok/s), on a host where other processes used 6–8 CPU cores.
+
+The "now" column is `8818360` (round 3 and the upstream merge), median of three runs on a quiet host; every run reproduces the same text. Plain decode varies more between runs than prefill (English 140.0–146.1 tok/s across the three), so its 143 is within run-to-run spread of kernel round 2's 145–146 rather than a regression: the interleaved A/B of the upstream merge measured plain decode 1.7–2.2% faster than round 3.
 
 - **Hardware gap:** the 6900 XT has about half the memory bandwidth of the 7900 XTX (512 vs 960 GB/s) and no matrix cores, so prefill uses packed int8 dot products instead of WMMA.
 - **DFlash2 prefill:** on the 6900 XT, DFlash2 prefills at the same batch of 1024 as ordinary generation, so it loses no prefill speed. Upstream's `e5cbe3f` verifier prefilled at a narrower width. Upstream's later commits close that gap on the 7900 XTX: at `595609a` it prefills at about 4,570 tokens/s with and without DFlash2.

@@ -1,5 +1,7 @@
 #include <stdint.h>
 #include <omp.h>
+#include <pthread.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -40,6 +42,82 @@ static void advise_rows(const uint8_t *table, size_t stride, const uint32_t *ids
 int citron_prefetch_rows(const uint8_t *table, int type, int cols, uint32_t rows, const uint32_t *ids, int count) {
     for (int i = 0; i < count; ++i) if (ids[i] >= rows) return -1;
     advise_rows(table, ggml_row_size(type, cols), ids, count);
+    return 0;
+}
+
+/* One background thread issues the read requests of a decode or verification
+ * window's PLE rows (16 per token, each in its own page of a table far larger
+ * than the page cache). Each request is a system call of a few microseconds
+ * that starts a file read. Off the calling thread, the trunk input can be
+ * gathered and the first groups submitted while the requests go out. */
+static pthread_mutex_t advise_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t advise_wake = PTHREAD_COND_INITIALIZER, advise_idle = PTHREAD_COND_INITIALIZER;
+static const uint8_t *advise_table;
+static size_t advise_stride;
+static uint32_t *advise_ids;
+static int advise_count, advise_busy, advise_started;
+
+static void *advise_worker(void *unused) {
+    (void)unused;
+    pthread_mutex_lock(&advise_lock);
+    for (;;) {
+        while (!advise_ids) pthread_cond_wait(&advise_wake, &advise_lock);
+        const uint8_t *table = advise_table;
+        size_t stride = advise_stride;
+        uint32_t *ids = advise_ids;
+        int count = advise_count;
+        pthread_mutex_unlock(&advise_lock);
+        advise_rows(table, stride, ids, count);
+        free(ids);
+        pthread_mutex_lock(&advise_lock);
+        advise_ids = NULL;
+        advise_busy = 0;
+        pthread_cond_broadcast(&advise_idle);
+    }
+    return NULL;
+}
+
+// Wait until the read requests of the last asynchronous prefetch are issued.
+// Rows read afterwards are cached or in flight, never faulted in on their own.
+void citron_prefetch_wait(void) {
+    pthread_mutex_lock(&advise_lock);
+    while (advise_busy) pthread_cond_wait(&advise_idle, &advise_lock);
+    pthread_mutex_unlock(&advise_lock);
+}
+
+// citron_prefetch_rows on the background thread. Falls back to the calling
+// thread when the thread cannot start or the window is large.
+int citron_prefetch_rows_async(const uint8_t *table, int type, int cols, uint32_t rows, const uint32_t *ids, int count) {
+    for (int i = 0; i < count; ++i) if (ids[i] >= rows) return -1;
+    if (count <= 0) return 0;
+    size_t stride = ggml_row_size(type, cols);
+    uint32_t *copy = count < 256 ? malloc((size_t)count * sizeof(*ids)) : NULL;
+    if (!copy) { advise_rows(table, stride, ids, count); return 0; }
+    memcpy(copy, ids, (size_t)count * sizeof(*ids));
+    pthread_mutex_lock(&advise_lock);
+    while (advise_busy) pthread_cond_wait(&advise_idle, &advise_lock);
+    if (!advise_started) {
+        pthread_t thread;
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        pthread_attr_setstacksize(&attr, 1 << 16);
+        advise_started = pthread_create(&thread, &attr, advise_worker, NULL) == 0;
+        pthread_attr_destroy(&attr);
+        if (!advise_started) {
+            pthread_mutex_unlock(&advise_lock);
+            advise_rows(table, stride, copy, count);
+            free(copy);
+            return 0;
+        }
+    }
+    advise_table = table;
+    advise_stride = stride;
+    advise_ids = copy;
+    advise_count = count;
+    advise_busy = 1;
+    pthread_cond_signal(&advise_wake);
+    pthread_mutex_unlock(&advise_lock);
     return 0;
 }
 

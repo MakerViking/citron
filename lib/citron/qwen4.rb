@@ -1353,11 +1353,22 @@ module Citron
       packed,rows = ple_rows(ids)
       graph,_,arena = active.first
       # A decode window can touch sixteen unrelated PLE rows per token.
-      @main.gather_packed(packed,@copies,prefetch:ids.size <= 8) { |bytes| arena.pointer(graph.input*4,bytes) }
+      # Request the trunk input rows, and the PLE rows on a background
+      # thread, before waiting for either: the device needs the PLE rows only
+      # after the groups before the first PLE layer, which the trunk input
+      # starts. A request reads just the row's pages, where a plain page
+      # fault would also read ahead.
+      window = ids.size <= 8
+      if window
+        @main.prefetch(packed)
+        @shard.prefetch_async(rows) unless prefetched
+      end
+      @main.gather_packed(packed,@copies) { |bytes| arena.pointer(graph.input*4,bytes) }
       write_images(arena,graph.input,start,ids.size,media) unless media.empty?
       ple = lambda do
+        Weights.prefetch_wait if window && !prefetched
         active.each do |g,_,dst|
-          @shard.gather_packed(rows,prefetch:!prefetched) { |bytes| dst.pointer(g.ple_input*4,bytes) } if g.ple_input
+          @shard.gather_packed(rows,prefetch:!prefetched && !window) { |bytes| dst.pointer(g.ple_input*4,bytes) } if g.ple_input
         end
       end
       return ple if defer

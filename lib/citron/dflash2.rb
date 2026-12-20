@@ -297,6 +297,7 @@ module Citron
       end
       live = emit.call(anchor)
       while live
+        Compute.trace_mark(30) if Compute::TRACE
         sampling = sampling.after_token(anchor)
         pos = v.position
         # Copy from the context when the lookup policy expects it to beat
@@ -310,7 +311,7 @@ module Citron
           handle.flush_injection
           t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
           anchor = sampling.sample(v.step(anchor),rng)
-          handle.inject(pos,1)
+          handle.inject(pos,1,queue:true)
           seconds = Process.clock_gettime(Process::CLOCK_MONOTONIC)-t
           adaptive.observe_plain(seconds) if fallback
           plain_steps += 1
@@ -325,18 +326,26 @@ module Citron
           handle.flush_injection
           proposals = copied.map { |id| [id,{id=>1.0}] }
         else
-          proposals = DFlash2.propose(handle,pos,anchor,width,sampling,draft_rng,confidence,adaptive)
+          # The verifier's deferred restore runs behind the forecast.
+          behind = v if v.respond_to?(:take_deferred_restore)
+          proposals = DFlash2.propose(handle,pos,anchor,width,sampling,draft_rng,confidence,adaptive,behind:behind)
         end
         elapsed[:inject_and_draft] += Process.clock_gettime(Process::CLOCK_MONOTONIC)-t
+        Compute.trace_mark(33) if Compute::TRACE
         t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
         block = [anchor]+proposals.map(&:first)
         rows = v.verify(block,minimum_keep:1)
+        Compute.trace_mark(35) if Compute::TRACE
         good,next_id,sampling = DFlash2.accept(proposals,rows,sampling,rng)
+        Compute.trace_mark(36) if Compute::TRACE
         elapsed[:verify] += Process.clock_gettime(Process::CLOCK_MONOTONIC)-t
         t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        # The injection runs while the host finishes the round; the queue
+        # still orders it after this verification and before the forecast.
+        handle.inject(pos,1+good,queue:true)
         v.commit(1+good,defer:true)
-        handle.inject(pos,1+good,defer:true)
         elapsed[:commit] += Process.clock_gettime(Process::CLOCK_MONOTONIC)-t
+        Compute.trace_mark(37) if Compute::TRACE
         if copied
           lookup.observe(proposals.size,good)
         else
@@ -349,12 +358,15 @@ module Citron
         proposals.first(good).each { |id,_| live=emit.call(id); break unless live }
         anchor = next_id
         live=emit.call(anchor) if live
+        Compute.trace_mark(38) if Compute::TRACE
       end
       [rounds,emitted,proposed,accepted,elapsed,plain_steps,plain_seconds]
     end
 
-    def self.propose(handle,pos,anchor,width,sampling,rng,min_confidence,adaptive=nil)
-      raw = handle.lattice(pos,anchor)
+    # behind: the verifier, whose deferred restore runs during the proposals.
+    def self.propose(handle,pos,anchor,width,sampling,rng,min_confidence,adaptive=nil,behind:nil)
+      raw = behind ? handle.lattice(pos,anchor,behind:behind) : handle.lattice(pos,anchor)
+      Compute.trace_mark(32) if Compute::TRACE
       predecessor = 0
       proposals = []
       # The sampled policy decides before each draw; greedy picks afterwards.

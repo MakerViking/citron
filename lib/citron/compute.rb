@@ -85,6 +85,10 @@ module Citron
       end
     end
 
+    # CITRON_PROFILE_HOST=PATH logs a host/device timeline (src/compute.c);
+    # mark adds a numbered host timestamp to it.
+    TRACE = trace?
+
     def self.check(status)
       raise "Vulkan returned #{status}" unless status.zero?
     end

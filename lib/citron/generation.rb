@@ -234,6 +234,7 @@ module Citron
         loop do
           prefill_seconds = clock-prompt_start if pos == ids.size-1
           ple = embedding.write_inputs(active,[id],start:pos,media:layout.media,defer:split.positive?)
+          Compute.trace_mark(20) if Compute::TRACE
           position = [pos].pack('L<')
           rope = layout.rows(pos,1)
           active.each do |g,_,arena|
@@ -244,6 +245,7 @@ module Citron
           if history && pos >= ids.size
             history = graphs.last.write_penalty_history(active.last.last, history, [id])
           end
+          Compute.trace_mark(21) if Compute::TRACE
           run.call(pos < ids.size ? active.size-1 : active.size,0,ple,nil)
           prompt_eval_seconds = clock-prompt_start if pos == ids.size
           if pos < ids.size
@@ -268,13 +270,16 @@ module Citron
             row = active.last.last[addr,8*top_k]
             id = sampling.sample(row,rng)
           end
+          Compute.trace_mark(22) if Compute::TRACE
           break if Vocab.eog?(vocab,id)
           yield id
+          Compute.trace_mark(23) if Compute::TRACE
           sampling = sampling.after_token(id)
           last = clock
           first ||= last
           generated += 1
           break if generated == limit
+          Compute.trace_mark(24) if Compute::TRACE
         end
         if profiled_steps.positive?
           report_gpu_times(decode_times.transform_values { |total| total/profiled_steps }, "mean of #{profiled_steps} decode steps")

@@ -211,6 +211,28 @@ static VALUE r_run_draft(VALUE self, VALUE ctx, VALUE mode) {
     return INT2NUM(citron_run_draft(gpu(ctx), NUM2UINT(mode)));
 }
 
+// The drafter, then count target groups in mode (queued, not waited for).
+static VALUE r_run_draft_follow(VALUE self, VALUE ctx, VALUE inject, VALUE array, VALUE count, VALUE mode) {
+    unsigned n = chain_count(array, count);
+    VALUE storage;
+    Compute **items = RB_ALLOCV_N(Compute *, storage, n);
+    chain(array, items, n);
+    int status = citron_run_draft_follow(gpu(ctx), NUM2UINT(inject), items, n, NUM2UINT(mode));
+    RB_ALLOCV_END(storage);
+    return INT2NUM(status);
+}
+
+// Submit count groups' schedule in mode without waiting for it.
+static VALUE r_queue_chain(VALUE self, VALUE array, VALUE count, VALUE mode) {
+    unsigned n = chain_count(array, count);
+    VALUE storage;
+    Compute **items = RB_ALLOCV_N(Compute *, storage, n);
+    chain(array, items, n);
+    int status = citron_queue_chain(items, n, NUM2UINT(mode));
+    RB_ALLOCV_END(storage);
+    return INT2NUM(status);
+}
+
 static VALUE r_input(VALUE self, VALUE ctx, VALUE offset, VALUE bytes) {
     citron_input(gpu(ctx), NUM2ULL(offset), NUM2UINT(bytes));
     return Qnil;
@@ -391,6 +413,15 @@ static VALUE r_probe(VALUE self, VALUE gpu_index) {
     return h;
 }
 
+static VALUE r_trace_mark(VALUE self, VALUE id) {
+    citron_trace_mark(NUM2INT(id));
+    return Qnil;
+}
+
+static VALUE r_trace_enabled(VALUE self) {
+    return citron_trace_enabled() ? Qtrue : Qfalse;
+}
+
 void citron_init_compute(VALUE citron) {
     VALUE mod = rb_define_module_under(citron, "Compute");
     context_class = rb_define_class_under(mod, "Context", rb_cObject);
@@ -414,6 +445,8 @@ void citron_init_compute(VALUE citron) {
     rb_define_singleton_method(mod, "begin_prompt", r_begin_prompt, 1);
     rb_define_singleton_method(mod, "begin_extra", r_begin_extra, 2);
     rb_define_singleton_method(mod, "run_draft", r_run_draft, 2);
+    rb_define_singleton_method(mod, "run_draft_follow", r_run_draft_follow, 5);
+    rb_define_singleton_method(mod, "queue_chain", r_queue_chain, 3);
     rb_define_singleton_method(mod, "input", r_input, 3);
     rb_define_singleton_method(mod, "inputs", r_inputs, 2);
     rb_define_singleton_method(mod, "output", r_output, 3);
@@ -435,4 +468,6 @@ void citron_init_compute(VALUE citron) {
     rb_define_singleton_method(mod, "last_ticks", r_last_ticks, 3);
     rb_define_singleton_method(mod, "transfer_kv", r_transfer_kv, 8);
     rb_define_singleton_method(mod, "local_copies", r_local_copies, 3);
+    rb_define_singleton_method(mod, "trace_mark", r_trace_mark, 1);
+    rb_define_singleton_method(mod, "trace?", r_trace_enabled, 0);
 }

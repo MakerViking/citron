@@ -511,6 +511,14 @@ module Citron
       @pending = nil
     end
 
+    # Hand the deferred restore to a caller that queues it now (behind the
+    # drafter, Compute.run_draft_follow): [chain, trunk groups, mode], or nil.
+    def take_deferred_restore
+      return unless @deferred_restore
+      restore, @deferred_restore = @deferred_restore, nil
+      [@chain, @active.size-1, restore]
+    end
+
     def step(id)
       raise 'pending verification' if @pending
       text_rows(1)
@@ -575,6 +583,7 @@ module Citron
         phase = @pending ? @langfix_phase.dup : @langfix_phase
         graph.write_langfix_phase(arena,phase,ids)
       end
+      Compute.trace_mark(34) if Compute::TRACE
       run(mode,head,checkpoint:checkpoint,ple:ple,ahead:ahead)
       @pending_prompt_features = mode == 1 && @batch > Qwen4VerifierGraph::TAIL_WIDTH
       @tokens&.concat(ids) unless @pending

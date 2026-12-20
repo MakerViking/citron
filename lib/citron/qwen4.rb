@@ -1367,9 +1367,11 @@ module Citron
       write_images(arena,graph.input,start,ids.size,media) unless media.empty?
       ple = lambda do
         Weights.prefetch_wait if window && !prefetched
+        Compute.trace_mark(25) if Compute::TRACE
         active.each do |g,_,dst|
           @shard.gather_packed(rows,prefetch:!prefetched && !window) { |bytes| dst.pointer(g.ple_input*4,bytes) } if g.ple_input
         end
+        Compute.trace_mark(26) if Compute::TRACE
       end
       return ple if defer
       ple.call

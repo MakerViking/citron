@@ -132,7 +132,9 @@ module Citron
       end
     end
 
-    def inject(pos,n,data=nil,source_row:0,defer:false)
+    # defer: run with the next forecast; queue: submit now without waiting
+    # (the next wait, such as the forecast's, completes it).
+    def inject(pos,n,data=nil,source_row:0,defer:false,queue:false)
       raise 'unconsumed draft features' if @pending_injection
       raise 'invalid feature batch' unless pos>=0 && n.between?(1,32) && source_row>=0
       if @buffers
@@ -147,6 +149,8 @@ module Citron
       mode = n<=8 ? 2 : 3
       if defer
         @pending_injection = mode
+      elsif queue
+        Compute.check(Compute.queue_chain(@chain,1,mode))
       else
         Compute.check(Compute.run_chain(@chain,1,mode))
       end
@@ -175,11 +179,17 @@ module Citron
       Compute.check(Compute.run_chain(@chain,1,Compute::LOAD_STATE))
     end
 
-    def lattice(pos,anchor)
+    # behind: a verifier whose deferred restore is queued behind the forecast
+    # and runs while the host builds the proposals (Compute.run_draft_follow).
+    def lattice(pos,anchor,behind: nil)
       raise 'missing committed features' unless pos==@next_pos
       @host[@params*4,16] = [pos,@width,@first,anchor].pack('L4')
       @embedding.gather([anchor]) { |bytes| @host.pointer(@input*4,bytes) }
-      if @pending_injection
+      Compute.trace_mark(31) if Compute::TRACE
+      if (follow = behind&.take_deferred_restore)
+        Compute.check(Compute.run_draft_follow(@ctx,@pending_injection || 0,*follow))
+        @pending_injection = nil
+      elsif @pending_injection
         Compute.check(Compute.run_draft(@ctx,@pending_injection))
         @pending_injection = nil
       else

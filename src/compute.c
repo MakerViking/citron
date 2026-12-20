@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define MAX_TIMESTAMPS 8192
 #define EXTRA_COMMANDS 40
@@ -38,17 +39,190 @@ struct Compute {
     VkDescriptorSet set;
     VkCommandPool commands;
     VkCommandBuffer cmd, decode_cmd, prompt_cmd, extra[EXTRA_COMMANDS];
-    VkQueryPool timers;
+    VkQueryPool timers, host_timers;
+    VkFence fence;
+    uint32_t trace_id;
     float timestamp_ns;
     uint32_t timed_dispatches;
     char name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
 };
+
+/* CITRON_PROFILE_HOST=PATH: a host/device timeline for the host-gap study.
+ * Every command buffer gets one timestamp pair in its own query slots (first
+ * command to last), every chained submission logs host CLOCK_MONOTONIC marks
+ * around its submits, host work and wait, and the Ruby side adds its own marks
+ * (citron_trace_mark). Device ticks map to host time through
+ * VK_KHR_calibrated_timestamps, sampled after each wait. The text log is
+ * written at exit. Off by default; nothing below runs without the variable. */
+#define TRACE_SLOTS (2 * (2 + EXTRA_COMMANDS))
+static struct {
+    int on;
+    char path[512];
+    double *log;
+    size_t used, capacity;
+    uint32_t contexts;
+    PFN_vkGetCalibratedTimestampsKHR calibrate;
+    VkTimeDomainKHR host_domain;
+} trace;
+
+static double trace_now(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1e9 + t.tv_nsec;
+}
+
+static void trace_dump(void) {
+    if (!trace.log) return;
+    FILE *f = fopen(trace.path, "w");
+    if (!f) return;
+    for (size_t i = 0; i < trace.used;) {
+        int kind = (int)trace.log[i];
+        if (kind == 1) {
+            fprintf(f, "M %d %.0f\n", (int)trace.log[i+1], trace.log[i+2]);
+            i += 3;
+        } else {
+            uint32_t n = (uint32_t)trace.log[i+1];
+            fprintf(f, "%s %u", kind == 3 ? "F" : "S", n);
+            for (int k = 0; k < 7; ++k) fprintf(f, " %.0f", trace.log[i+2+k]);
+            for (uint32_t b = 0; b < n; ++b) {
+                const double *x = trace.log + i + 9 + 4*b;
+                fprintf(f, " %d:%d:%.0f:%.0f", (int)x[0], (int)x[1], x[2], x[3]);
+            }
+            fputc('\n', f);
+            i += 9 + 4*n;
+        }
+    }
+    fclose(f);
+}
+
+static int trace_reserve(size_t n) {
+    if (trace.used + n <= trace.capacity) return 1;
+    size_t capacity = trace.capacity ? 2*trace.capacity : 1 << 20;
+    while (capacity < trace.used + n) capacity *= 2;
+    double *log = realloc(trace.log, capacity * sizeof(double));
+    if (!log) return 0;
+    trace.log = log;
+    trace.capacity = capacity;
+    return 1;
+}
+
+static void trace_init(void) {
+    static int done;
+    if (done) return;
+    done = 1;
+    const char *path = getenv("CITRON_PROFILE_HOST");
+    if (!path || !path[0] || strlen(path) >= sizeof(trace.path)) return;
+    strcpy(trace.path, path);
+    trace.on = 1;
+    atexit(trace_dump);
+}
+
+void citron_trace_mark(int id) {
+    if (!trace.on || !trace_reserve(3)) return;
+    double *x = trace.log + trace.used;
+    x[0] = 1; x[1] = id; x[2] = trace_now();
+    trace.used += 3;
+}
+
+int citron_trace_enabled(void) { trace_init(); return trace.on; }
+
+static void trace_stamp_begin(Compute *c) {
+    if (!c->host_timers) return;
+    uint32_t slot = 2u * (uint32_t)c->recording_mode;
+    vkCmdResetQueryPool(c->cmd, c->host_timers, slot, 2);
+    vkCmdWriteTimestamp(c->cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, c->host_timers, slot);
+}
+
+static void trace_stamp_end(Compute *c) {
+    if (c->host_timers)
+        vkCmdWriteTimestamp(c->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, c->host_timers, 2u*(uint32_t)c->recording_mode + 1);
+}
+
+/* marks: entry, first submit, stage 0, second submit, stage 1, wait.
+ * kind 2: a submission the host waited for; kind 3: one queued behind it
+ * without a wait (logged at the next wait, once its timestamps exist). */
+static void trace_record(Compute **items, const uint32_t *modes, uint32_t total, const double marks[6], int kind) {
+    if (!trace.on || !trace_reserve(9 + 4*(size_t)total)) return;
+    Compute *c = items[0];
+    uint64_t stamps[2], deviation = 0;
+    double offset = 0, period = c->timestamp_ns;
+    int calibrated = 0;
+    if (trace.calibrate) {
+        VkCalibratedTimestampInfoKHR info[2] = {
+            {.sType = VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_KHR, .timeDomain = VK_TIME_DOMAIN_DEVICE_KHR},
+            {.sType = VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_KHR, .timeDomain = trace.host_domain}};
+        if (trace.calibrate(c->device, 2, info, stamps, &deviation) == VK_SUCCESS) {
+            offset = (double)stamps[1] - stamps[0] * period;
+            calibrated = 1;
+        }
+    }
+    double *x = trace.log + trace.used;
+    x[0] = kind; x[1] = total;
+    memcpy(x+2, marks, 6*sizeof(double));
+    for (uint32_t b = 0; b < total; ++b) {
+        Compute *g = items[b];
+        uint32_t mode = modes[b];
+        uint64_t ticks[2] = {0, 0};
+        double *y = x + 9 + 4*b;
+        y[0] = g->trace_id; y[1] = mode; y[2] = y[3] = 0;
+        if (calibrated && g->host_timers &&
+            vkGetQueryPoolResults(g->device, g->host_timers, 2*mode, 2, sizeof(ticks), ticks, sizeof(*ticks),
+                                  VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+            y[2] = offset + ticks[0] * period;
+            y[3] = offset + ticks[1] * period;
+        }
+    }
+    x[8] = trace_now();
+    trace.used += 9 + 4*(size_t)total;
+}
+
+#define TRACE_FOLLOW 64
+static struct { Compute *items[TRACE_FOLLOW]; uint32_t modes[TRACE_FOLLOW], total; double marks[6]; } trace_follow[4];
+static uint32_t trace_follows;
+
+// A submission nobody waited for yet; logged after the next wait.
+static void trace_queued(Compute **groups, uint32_t count, uint32_t mode, double entry, double submitted) {
+    if (!trace.on || trace_follows == 4 || count > TRACE_FOLLOW) return;
+    __typeof__(trace_follow[0]) *f = &trace_follow[trace_follows++];
+    for (uint32_t i = 0; i < count; ++i) { f->items[i] = groups[i]; f->modes[i] = mode; }
+    f->total = count;
+    f->marks[0] = entry;
+    for (int k = 1; k < 6; ++k) f->marks[k] = submitted;
+}
+
+static void trace_sequence(Compute **groups, const uint32_t *ctx_modes, uint32_t total, const double marks[6]) {
+    if (!trace.on) return;
+    Compute *items[total];
+    uint32_t modes[total];
+    for (uint32_t b = 0; b < total; ++b) { items[b] = groups[ctx_modes[2*b]]; modes[b] = ctx_modes[2*b+1]; }
+    trace_record(items, modes, total, marks, 2);
+    for (uint32_t i = 0; i < trace_follows; ++i)
+        trace_record(trace_follow[i].items, trace_follow[i].modes, trace_follow[i].total, trace_follow[i].marks, 3);
+    trace_follows = 0;
+}
+
+static int trace_calibration_supported(VkPhysicalDevice gpu) {
+    uint32_t n = 0;
+    vkEnumerateDeviceExtensionProperties(gpu, NULL, &n, NULL);
+    VkExtensionProperties *ext = calloc(n ? n : 1, sizeof(*ext));
+    if (!ext) return 0;
+    vkEnumerateDeviceExtensionProperties(gpu, NULL, &n, ext);
+    int found = 0;
+    for (uint32_t i = 0; i < n; ++i)
+        if (!strcmp(ext[i].extensionName, VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME)) found = 1;
+    free(ext);
+    if (!found) return 0;
+    trace.host_domain = VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR;
+    return 1;
+}
 
 void citron_free(Compute *c) {
     if (!c) return;
     if (c->device) {
         vkDeviceWaitIdle(c->device);
         vkDestroyQueryPool(c->device, c->timers, NULL);
+        vkDestroyQueryPool(c->device, c->host_timers, NULL);
+        vkDestroyFence(c->device, c->fence, NULL);
         vkDestroyCommandPool(c->device, c->commands, NULL);
         vkDestroyDescriptorPool(c->device, c->descriptors, NULL);
         for (uint32_t i = 0; i < c->pipeline_count; ++i)
@@ -378,12 +552,18 @@ int citron_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t le
             .storageBuffer16BitAccess = v11.storageBuffer16BitAccess, .pNext = &v12};
         if (!cooperative) v12.pNext = NULL;
         v13.pNext = &v11;
-        const char *extensions[] = {VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME};
+        const char *extensions[2];
+        uint32_t extension_count = 0;
+        if (cooperative) extensions[extension_count++] = VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME;
+        int calibrate = citron_trace_enabled() && timestamps && trace_calibration_supported(gpu);
+        if (calibrate) extensions[extension_count++] = VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME;
         VkDeviceCreateInfo di = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
             .queueCreateInfoCount = 1, .pQueueCreateInfos = &qi, .pNext = &v13,
-            .enabledExtensionCount = cooperative ? 1u : 0u, .ppEnabledExtensionNames = extensions};
+            .enabledExtensionCount = extension_count, .ppEnabledExtensionNames = extensions};
         CHECK(vkCreateDevice(gpu, &di, NULL, &c->device));
         vkGetDeviceQueue(c->device, family, 0, &c->queue);
+        if (calibrate)
+            trace.calibrate = (PFN_vkGetCalibratedTimestampsKHR)vkGetDeviceProcAddr(c->device, "vkGetCalibratedTimestampsKHR");
     }
     c->family = family;
     if (bytes > props.limits.maxStorageBufferRange) { rc = VK_ERROR_FEATURE_NOT_PRESENT; goto fail; }
@@ -464,6 +644,13 @@ int citron_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t le
             .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = MAX_TIMESTAMPS};
         CHECK(vkCreateQueryPool(c->device, &query, NULL, &c->timers));
         if (c->profile_mode == 0) vkCmdResetQueryPool(c->cmd, c->timers, 0, MAX_TIMESTAMPS);
+    }
+    if (timestamps && citron_trace_enabled()) {
+        VkQueryPoolCreateInfo query = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+            .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = TRACE_SLOTS};
+        CHECK(vkCreateQueryPool(c->device, &query, NULL, &c->host_timers));
+        c->trace_id = trace.contexts++;
+        trace_stamp_begin(c);
     }
     vkCmdBindPipeline(c->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipelines[0]);
     *out = c;
@@ -797,6 +984,7 @@ int citron_restart(Compute *c) {
     c->invalid_transfer = 0;
     c->timed_dispatches = 0;
     if (c->timers && c->profile_mode == 0) vkCmdResetQueryPool(c->cmd, c->timers, 0, MAX_TIMESTAMPS);
+    trace_stamp_begin(c);
     vkCmdBindPipeline(c->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipelines[0]);
     return VK_SUCCESS;
 }
@@ -809,6 +997,7 @@ int citron_finish(Compute *c) {
     }
     c->edge_open = 0;
     barrier(c, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+    trace_stamp_end(c);
     return vkEndCommandBuffer(c->cmd);
 }
 
@@ -896,6 +1085,7 @@ int citron_begin_prompt(Compute *c) {
     VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     rc = vkBeginCommandBuffer(c->cmd, &begin);
     if (rc == VK_SUCCESS && c->profile_mode == 1 && c->timers) vkCmdResetQueryPool(c->cmd, c->timers, 0, MAX_TIMESTAMPS);
+    if (rc == VK_SUCCESS) trace_stamp_begin(c);
     return rc;
 }
 
@@ -914,6 +1104,7 @@ int citron_begin_extra(Compute *c, unsigned slot) {
     rc = vkBeginCommandBuffer(c->cmd, &begin);
     if (rc == VK_SUCCESS && c->profile_mode == c->recording_mode && c->timers)
         vkCmdResetQueryPool(c->cmd, c->timers, 0, MAX_TIMESTAMPS);
+    if (rc == VK_SUCCESS) trace_stamp_begin(c);
     return rc;
 }
 
@@ -936,6 +1127,9 @@ static int run_sequence(Compute **groups, uint32_t count, const uint32_t *steps,
                         uint32_t split, int (*work)(void *, int), void *arg) {
     if (!count || !n || n > 3) return VK_ERROR_INITIALIZATION_FAILED;
     VkCommandBuffer cmds[n * count];
+    uint32_t ctx_modes[2 * n * count];
+    double marks[6] = {0};
+    if (trace.on) marks[0] = trace_now();
     uint32_t total = 0;
     for (uint32_t s = 0; s < n; ++s) {
         uint32_t length = steps[2*s], mode = steps[2*s+1];
@@ -945,6 +1139,8 @@ static int run_sequence(Compute **groups, uint32_t count, const uint32_t *steps,
             VkCommandBuffer cmd = mode >= 2 ? c->extra[mode-2] :
                                   mode == 1 ? c->prompt_cmd : (c->decode_cmd ? c->decode_cmd : c->cmd);
             if (!cmd) return VK_ERROR_INITIALIZATION_FAILED;
+            ctx_modes[2*total] = i;
+            ctx_modes[2*total+1] = mode;
             cmds[total++] = cmd;
         }
     }
@@ -954,17 +1150,25 @@ static int run_sequence(Compute **groups, uint32_t count, const uint32_t *steps,
     VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = first, .pCommandBuffers = cmds};
     VkResult rc = first ? vkQueueSubmit(groups[0]->queue, 1, &submit, VK_NULL_HANDLE) : VK_SUCCESS;
     if (rc != VK_SUCCESS) return rc;
+    if (trace.on) marks[1] = marks[2] = marks[3] = marks[4] = trace_now();
     if (work) {
         // On failure the queued prefix still completes before the caller unwinds.
         if (work(arg, 0)) { vkQueueWaitIdle(groups[0]->queue); return VK_SUCCESS; }
+        if (trace.on) marks[2] = trace_now();
         if (first < total) {
             submit.commandBufferCount = total - first;
             submit.pCommandBuffers = cmds + first;
             rc = vkQueueSubmit(groups[0]->queue, 1, &submit, VK_NULL_HANDLE);
         }
+        if (trace.on) marks[3] = marks[4] = trace_now();
         if (rc == VK_SUCCESS && work(arg, 1)) { vkQueueWaitIdle(groups[0]->queue); return VK_SUCCESS; }
+        if (trace.on) marks[4] = trace_now();
     }
     VkResult idle = vkQueueWaitIdle(groups[0]->queue);
+    if (trace.on) {
+        marks[5] = trace_now();
+        if (rc == VK_SUCCESS && idle == VK_SUCCESS) trace_sequence(groups, ctx_modes, total, marks);
+    }
     return rc == VK_SUCCESS ? idle : rc;
 }
 
@@ -979,6 +1183,71 @@ int citron_run_draft(Compute *c, uint32_t inject_mode) {
     if (inject_mode!=2 && inject_mode!=3) return VK_ERROR_INITIALIZATION_FAILED;
     uint32_t steps[]={1,inject_mode,1,0};
     return run_sequence(&c,1,steps,2,0,NULL,NULL);
+}
+
+// Queue the drafter's injection (if any) and forecast, then the given target
+// groups' schedule (the previous verification's deferred restore), and wait
+// only for the drafter. The restore runs on the device while the host builds
+// the proposals; the queue still orders it after the forecast and before the
+// next verification, exactly as when it is submitted with that verification.
+int citron_run_draft_follow(Compute *c, uint32_t inject_mode, Compute **groups, uint32_t count, uint32_t mode) {
+    if ((inject_mode && inject_mode != 2 && inject_mode != 3) || !count || count > TRACE_FOLLOW || mode < 2 || mode >= 2 + EXTRA_COMMANDS)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    VkCommandBuffer draft[2], follow[count];
+    uint32_t n = 0;
+    if (inject_mode && !(draft[n++] = c->extra[inject_mode-2])) return VK_ERROR_INITIALIZATION_FAILED;
+    if (!(draft[n++] = c->decode_cmd ? c->decode_cmd : c->cmd)) return VK_ERROR_INITIALIZATION_FAILED;
+    for (uint32_t i = 0; i < count; ++i)
+        if (groups[i]->queue != c->queue || !(follow[i] = groups[i]->extra[mode-2])) return VK_ERROR_INITIALIZATION_FAILED;
+    VkResult rc;
+    if (!c->fence) {
+        VkFenceCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        if ((rc = vkCreateFence(c->device, &fi, NULL, &c->fence)) != VK_SUCCESS) return rc;
+    } else if ((rc = vkResetFences(c->device, 1, &c->fence)) != VK_SUCCESS) return rc;
+    double marks[6] = {0}, follow_marks[6] = {0};
+    if (trace.on) marks[0] = trace_now();
+    VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = n, .pCommandBuffers = draft};
+    if ((rc = vkQueueSubmit(c->queue, 1, &submit, c->fence)) != VK_SUCCESS) return rc;
+    if (trace.on) follow_marks[0] = marks[1] = marks[2] = marks[3] = marks[4] = trace_now();
+    submit.commandBufferCount = count;
+    submit.pCommandBuffers = follow;
+    rc = vkQueueSubmit(c->queue, 1, &submit, VK_NULL_HANDLE);
+    if (trace.on) follow_marks[1] = follow_marks[2] = follow_marks[3] = follow_marks[4] = follow_marks[5] = trace_now();
+    // On a failed second submit the drafter still completes before the caller unwinds.
+    VkResult waited = vkWaitForFences(c->device, 1, &c->fence, VK_TRUE, UINT64_MAX);
+    if (trace.on && rc == VK_SUCCESS && waited == VK_SUCCESS) {
+        marks[5] = trace_now();
+        uint32_t modes[2] = {inject_mode, 0};
+        Compute *items[2] = {c, c};
+        // Earlier queued submissions completed before this one.
+        uint32_t queued = trace_follows;
+        trace_follows = 0;
+        if (inject_mode) trace_record(items, modes, 2, marks, 2);
+        else trace_record(items, modes + 1, 1, marks, 2);
+        for (uint32_t i = 0; i < queued; ++i)
+            trace_record(trace_follow[i].items, trace_follow[i].modes, trace_follow[i].total, trace_follow[i].marks, 3);
+        trace_queued(groups, count, mode, follow_marks[0], follow_marks[1]);
+    }
+    return rc == VK_SUCCESS ? waited : rc;
+}
+
+// Queue one schedule of the first count groups without waiting for it. A
+// later wait on the queue (any run, or the drafter's fence, whose signal
+// covers all earlier submissions) completes it; the caller must not rewrite
+// its host inputs before then.
+int citron_queue_chain(Compute **groups, uint32_t count, uint32_t mode) {
+    if (!count || mode >= 2 + EXTRA_COMMANDS) return VK_ERROR_INITIALIZATION_FAILED;
+    VkCommandBuffer cmds[count];
+    for (uint32_t i = 0; i < count; ++i) {
+        Compute *c = groups[i];
+        cmds[i] = mode >= 2 ? c->extra[mode-2] : mode == 1 ? c->prompt_cmd : (c->decode_cmd ? c->decode_cmd : c->cmd);
+        if (!cmds[i] || c->queue != groups[0]->queue) return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    double entry = trace.on ? trace_now() : 0;
+    VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = count, .pCommandBuffers = cmds};
+    VkResult rc = vkQueueSubmit(groups[0]->queue, 1, &submit, VK_NULL_HANDLE);
+    if (rc == VK_SUCCESS) trace_queued(groups, count, mode, entry, trace.on ? trace_now() : 0);
+    return rc;
 }
 
 // Prefix restoration is optional and belongs to the next target read. The

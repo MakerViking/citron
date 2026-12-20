@@ -816,6 +816,10 @@ void citron_link(Compute *dst, Compute *src, uint64_t input, uint64_t output, ui
     VkBuffer source = output >> 32 ? src->workspace : src->local_buffer;
     VkBuffer target = input >> 32 ? dst->workspace : dst->local_buffer;
     uint32_t from=(uint32_t)output, to=(uint32_t)input;
+    uint32_t from_limit = output >> 32 ? src->workspace_bytes : src->bytes;
+    uint32_t to_limit = input >> 32 ? dst->workspace_bytes : dst->bytes;
+    if (output >> 33 || input >> 33 || !source || !target || !bytes || from > from_limit || bytes > from_limit - from ||
+        to > to_limit || bytes > to_limit - to) { dst->invalid_transfer = 1; return; }
     // The input is already in place: one barrier orders the producer's writes
     // before this group's dispatches and its input uploads (citron_inputs)
     // after the earlier reads of the bytes they replace.

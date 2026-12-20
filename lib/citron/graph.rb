@@ -1,6 +1,7 @@
 require_relative 'compute'
 require_relative 'weights'
 require_relative 'graph_prefill'
+require_relative 'prefetch'
 
 module Citron
   # Single-sequence text decode. Each instance records a consecutive group of layers.
@@ -92,6 +93,7 @@ module Citron
     end
 
     def run(resident: false, previous: nil, gpu_index: nil, readback: true, last_prompt_lane: nil, lifetime: nil)
+      @prefetch_kernel ||= prompt_kernel('weight_prefetch') if Prefetch.enabled?
       paths = [decode_shader, attention_shader, 'prepare'].map { |k| shader_path(k) }
       Compute.open(arena_bytes, paths.shift, parent: previous&.first, gpu_index: gpu_index, workspace_bytes: workspace_bytes || 0, lifetime: lifetime) do |ctx, arena|
         @ctx = ctx
@@ -221,8 +223,21 @@ module Citron
 
     private
 
+    # Words of each dense weight, by offset (see Prefetch). Routed experts
+    # are excluded: an interval reads only the few that the router selects.
+    def prefetch_weights
+      @prefetch_weights ||= @weights.each_value.reject { |_,t,_| t.name.end_with?('_exps.weight') }
+        .to_h { |offset,t,expand| [offset, (weight_row_bytes(t,expand)*t.dims.drop(1).reduce(1,:*)+3)/4] }
+    end
+
+    def prefetch_plan(ops) = @prefetch_kernel ? Prefetch.plan(ops,prefetch_weights) : {}
+
+    def record_prefetch(ctx, ranges) = Prefetch.record(ctx,@prefetch_kernel,ranges)
+
     def record_scalar_grids(ctx)
-      @dispatches.each do |kernel,groups,params,independent|
+      plan = prefetch_plan(@dispatches.map { |_,_,params,independent| [params,independent] })
+      @dispatches.each_with_index do |(kernel,groups,params,independent),i|
+        record_prefetch(ctx,plan[i]) if plan[i]
         if independent
           Compute.record_grid_unjoined(ctx,kernel,params.pack('L16'),groups,1,1)
         else
@@ -237,7 +252,37 @@ module Citron
       inputs.unshift([@input*4, width*input_width*4]) unless previous
       Compute.inputs(ctx, inputs)
       record_input_transform(ctx,width)
-      dispatches.each { |kernel,params,groups,n,independent| record_grid(ctx,kernel,params,groups,n,independent) }
+      plan = width <= PREFETCH_ROWS ? prefetch_plan(prompt_prefetch_ops(dispatches)) : {}
+      dispatches.each_with_index do |(kernel,params,groups,n,independent),i|
+        record_prefetch(ctx,plan[i]) if plan[i]
+        record_grid(ctx,kernel,params,groups,n,independent)
+      end
+    end
+
+    # Verification windows up to this many rows prefetch weights. Wider
+    # schedules (prompt tails and prefill) reuse each weight over many rows.
+    PREFETCH_ROWS = 8
+
+    # Operand words of each prompt dispatch. Generic ops read their operands
+    # from parameter rows in the arena; the first row has the same weights as
+    # every other row of the dispatch.
+    def prompt_prefetch_ops(dispatches)
+      return [] unless @prefetch_kernel
+      kernels = @prompt_kernels.invert
+      indirect = KERNELS.each_index.map { |k| prompt_shader(k) }
+      tables = [[@prompt_base,@prompt_params]]
+      tables += @verify.each_value.map { |base,data,_| [base,data] } if @verify
+      tables += @tails.each_value.map { |_,base,data,_| [base,data] } if @tails
+      dispatches.map do |kernel,params,_,_,independent|
+        words = params.unpack('L16')
+        source = @workspace_sources ? @workspace_sources.fetch(kernel,kernel) : kernel
+        if kernels[source]&.first.to_s.start_with?(*indirect)
+          address = words.first*16
+          base,data = tables.find { |b,d| b && address >= b && address < b+d.bytesize/4 }
+          words += data.byteslice((address-base)*4,64).unpack('L16') if base
+        end
+        [words,independent]
+      end
     end
 
     # An independent dispatch has no barrier of its own: the next dispatch

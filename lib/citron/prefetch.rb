@@ -1,0 +1,51 @@
+require_relative 'compute'
+
+module Citron
+  # Infinity-Cache weight prefetch. Decode and short verification windows
+  # are chains of short barrier intervals. At the start of each interval, an
+  # unjoined grid reads the first BYTES of every dense weight that the next
+  # interval reads, so the next interval's first loads hit the 128 MiB cache
+  # instead of DRAM. The grid only reads, and the closing barrier of its own
+  # interval covers it, so results are unchanged. At 64K this saves 0.16 ms
+  # of GPU time per decode token. 0.5 MB and 1 MB per weight saved less, and
+  # 1.5 MB or more saved nothing. The DFlash2 forecast gained nothing.
+  # CITRON_PREFETCH=0 disables it; CITRON_PREFETCH=N sets the bytes per weight.
+  module Prefetch
+    BYTES = 750_000
+    GROUPS = 160
+
+    def self.bytes
+      @bytes ||= (v = ENV['CITRON_PREFETCH']) ? v.to_i : BYTES
+    end
+
+    def self.enabled? = bytes.positive?
+
+    # ops: [[operand words], independent] per dispatch in recording order.
+    # sizes: words of each prefetchable weight, by its offset in words.
+    # Returns the ranges [offset, words] to read at the first dispatch of
+    # each barrier interval: the weights that the following interval reads.
+    def self.plan(ops, sizes)
+      cap = bytes/4
+      return {} unless cap.positive?
+      intervals = [[]]
+      ops.each_with_index do |(_,independent),i|
+        intervals.last << i
+        intervals << [] unless independent
+      end
+      intervals.pop if intervals.last.empty?
+      plan = {}
+      intervals.each_cons(2) do |current,following|
+        offsets = following.flat_map { |j| ops[j][0].select { |word| sizes.key?(word) } }.uniq
+        plan[current.first] = offsets.map { |o| [o,[sizes[o],cap].min] } unless offsets.empty?
+      end
+      plan
+    end
+
+    # One unjoined grid per range.
+    def self.record(ctx, kernel, ranges)
+      ranges.each do |offset,words|
+        Compute.record_grid_unjoined(ctx,kernel,[offset,words,0,0].pack('L4').ljust(64,"\0"),GROUPS,1,1)
+      end
+    end
+  end
+end

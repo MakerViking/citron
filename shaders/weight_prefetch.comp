@@ -1,0 +1,24 @@
+#version 450
+// Read one weight range so that its lines sit in the L2 and the Infinity
+// Cache when the next barrier interval's dispatches load them. The graph
+// records this grid without a barrier at the start of the interval before.
+// It only reads: the store below is guarded by a value the host never sets.
+// Keep the push constants small and statically indexed. A larger block with
+// a dynamically indexed range table measured 0.05 ms per token slower at 4K
+// (probably because RADV then loads the constants from memory).
+layout(local_size_x=256) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform Params { uint offset, words, guard, sink; } p;
+
+void main() {
+    uint stride = gl_NumWorkGroups.x*256u;
+    uint i = gl_GlobalInvocationID.x;
+    uint acc = 0u;
+    for (; i + 7u*stride < p.words; i += 8u*stride) {
+        uint a = w[p.offset+i], b = w[p.offset+i+stride], c = w[p.offset+i+2u*stride], d = w[p.offset+i+3u*stride];
+        uint e = w[p.offset+i+4u*stride], f = w[p.offset+i+5u*stride], g = w[p.offset+i+6u*stride], h = w[p.offset+i+7u*stride];
+        acc ^= a ^ b ^ c ^ d ^ e ^ f ^ g ^ h;
+    }
+    for (; i < p.words; i += stride) acc ^= w[p.offset+i];
+    if (p.guard == 0x5eedu && acc == 0x9e3779b9u) w[p.sink] = acc;
+}

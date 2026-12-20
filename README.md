@@ -159,6 +159,7 @@ A profile of one 64K decode step found the GPU busy for 6.72 ms per token, while
 - **Temporary-memory aliasing race.** Temporaries were packed using per-op lifetimes, but fused row units read one buffer while writing another that shared the same address. On some prefill batch sizes this caused NaNs and nondeterministic output. Packing now accounts for every schedule: decode, prefill, tails and verify. Reported upstream as [kazuho/citron#6](https://github.com/kazuho/citron/issues/6).
 - **Lossless DFlash2.** The DeltaNet and pooled-indexer arithmetic is now `precise`, so decode, verification and prefill agree bit for bit. The verifier prefills at batch 1024, like ordinary generation.
 - **Out-of-vocabulary tokens.** If the GPU returns a token outside the vocabulary, generation now stops with a clear error.
+- **Vulkan memory model scope.** Shaders on the Vulkan memory model use Device-scope atomics and barriers, which require the `vulkanMemoryModelDeviceScope` feature; the device now enables it alongside `vulkanMemoryModel` (found by the Khronos validation layer; RADV accepted the shaders without it). With it, core validation reports no errors on decode, DFlash2, sampling, image input and `check-verify-rows`.
 
 **Diagnostics** (in `diagnostics/`)
 - `check-temporary-aliasing`: static check for every schedule and batch size (`any` as the prompt length checks the server's tails).

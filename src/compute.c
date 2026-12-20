@@ -370,7 +370,10 @@ int citron_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t le
             .shaderFloat16 = v12.shaderFloat16, .shaderInt8 = v12.shaderInt8,
             .storageBuffer8BitAccess = v12.storageBuffer8BitAccess,
             .shaderStorageBufferArrayNonUniformIndexing = workspace_bytes != 0,
-            .vulkanMemoryModel = v12.vulkanMemoryModel, .pNext = &matrix};
+            /* Shaders on the Vulkan memory model use Device scope (atomics,
+             * barriers), which needs vulkanMemoryModelDeviceScope as well. */
+            .vulkanMemoryModel = v12.vulkanMemoryModel,
+            .vulkanMemoryModelDeviceScope = v12.vulkanMemoryModelDeviceScope, .pNext = &matrix};
         v11 = (VkPhysicalDeviceVulkan11Features){.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
             .storageBuffer16BitAccess = v11.storageBuffer16BitAccess, .pNext = &v12};
         if (!cooperative) v12.pNext = NULL;

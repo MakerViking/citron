@@ -71,6 +71,7 @@ static int advise_count, advise_busy, advise_started, advise_forks;
 static void advise_prepare(void) { pthread_mutex_lock(&advise_lock); }
 static void advise_parent(void) { pthread_mutex_unlock(&advise_lock); }
 static void advise_child(void) {
+    // Only a request no worker has claimed yet: the child owns it.
     free(advise_ids);
     advise_ids = NULL;
     advise_busy = advise_started = 0;
@@ -97,11 +98,13 @@ static void *advise_worker(void *unused) {
         size_t stride = advise_stride;
         uint32_t *ids = advise_ids;
         int count = advise_count;
+        // Claim the request under the lock: a fork while it is being issued
+        // must not leave the child a pointer this thread frees.
+        advise_ids = NULL;
         pthread_mutex_unlock(&advise_lock);
         advise_rows(table, stride, ids, count);
         free(ids);
         pthread_mutex_lock(&advise_lock);
-        advise_ids = NULL;
         advise_busy = 0;
         pthread_cond_broadcast(&advise_idle);
     }

@@ -15,7 +15,18 @@ module Citron
     GROUPS = 160
 
     def self.bytes
-      @bytes ||= (v = ENV['CITRON_PREFETCH']) ? v.to_i : BYTES
+      @bytes ||= parse(ENV['CITRON_PREFETCH'])
+    end
+
+    # Unset: BYTES. "0", "off" or "false": disabled. A decimal byte count of
+    # at least 4: that many bytes. Anything else warns and uses BYTES.
+    def self.parse(value)
+      return BYTES if value.nil?
+      text = value.strip.downcase
+      return 0 if %w[0 off false].include?(text)
+      return text.to_i if text.match?(/\A[0-9]+\z/) && text.to_i >= 4
+      warn "CITRON_PREFETCH=#{value.inspect} is not 0, off, false or a byte count of at least 4; using #{BYTES}"
+      BYTES
     end
 
     def self.enabled? = bytes.positive?
@@ -48,7 +59,8 @@ module Citron
         unless offset >= 0 && words.positive? && offset+words <= limit && offset+words < 2**32
           raise RangeError, "prefetch range #{offset}+#{words} words outside a #{limit}-word buffer"
         end
-        Compute.record_grid_unjoined(ctx,kernel,[offset,words,0,0].pack('L4').ljust(64,"\0"),GROUPS,1,1)
+        # Untimed: profiles keep one timestamp slot per listed dispatch.
+        Compute.record_helper_grid(ctx,kernel,[offset,words,0,0].pack('L4').ljust(64,"\0"),GROUPS)
       end
     end
   end

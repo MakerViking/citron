@@ -486,7 +486,10 @@ void citron_dispatch(Compute *c, const uint32_t params[4], uint32_t groups) {
     barrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
 }
 
-static void record_grid(Compute *c, uint32_t kernel, const uint32_t params[16], uint32_t groups, uint32_t batch, uint32_t depth, int join) {
+enum { GRID_JOIN = 1, GRID_UNTIMED = 2 };
+
+static void record_grid(Compute *c, uint32_t kernel, const uint32_t params[16], uint32_t groups, uint32_t batch, uint32_t depth, int flags) {
+    int join = flags & GRID_JOIN;
     int timed = c->profile_mode == c->recording_mode && c->timers && c->timed_dispatches < MAX_TIMESTAMPS / 2;
     if (c->edge) {
         if (timed && !c->edge_open && c->timed_dispatches == 0) {
@@ -495,6 +498,7 @@ static void record_grid(Compute *c, uint32_t kernel, const uint32_t params[16], 
         }
         timed = 0;
     }
+    if (flags & GRID_UNTIMED) timed = 0;
     if (timed) vkCmdWriteTimestamp(c->cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, c->timers, 2*c->timed_dispatches);
     vkCmdBindPipeline(c->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipelines[kernel]);
     vkCmdBindDescriptorSets(c->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c->layout, 0, 1, &c->set, 0, NULL);
@@ -505,12 +509,19 @@ static void record_grid(Compute *c, uint32_t kernel, const uint32_t params[16], 
 }
 
 void citron_record_grid(Compute *c, uint32_t kernel, const uint32_t params[16], uint32_t groups, uint32_t batch, uint32_t depth) {
-    record_grid(c,kernel,params,groups,batch,depth,1);
+    record_grid(c,kernel,params,groups,batch,depth,GRID_JOIN);
 }
 
 // The following independent dispatch provides the barrier for both grids.
 void citron_record_grid_unjoined(Compute *c, uint32_t kernel, const uint32_t params[16], uint32_t groups, uint32_t batch, uint32_t depth) {
     record_grid(c,kernel,params,groups,batch,depth,0);
+}
+
+// An unjoined helper grid outside the caller's dispatch list (weight
+// prefetch). It takes no timestamp slot, so profiles keep one slot per
+// listed dispatch; an edge span still opens at it.
+void citron_record_helper_grid(Compute *c, uint32_t kernel, const uint32_t params[16], uint32_t groups) {
+    record_grid(c,kernel,params,groups,1,1,GRID_UNTIMED);
 }
 
 void citron_record(Compute *c, uint32_t kernel, const uint32_t params[16], uint32_t groups) {

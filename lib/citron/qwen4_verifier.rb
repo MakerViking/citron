@@ -336,7 +336,15 @@ module Citron
       raise 'pending verification' if @pending
       raise 'this target has a single output head' unless @heads
       trunk,ctx, = @active[-2]
-      @active[-1] = @heads.open(candidates,sampling,[ctx,trunk.output])
+      begin
+        @active[-1] = @heads.open(candidates,sampling,[ctx,trunk.output])
+      rescue Exception
+        # open freed the previous head before building this one: forget it,
+        # so nothing submits a freed context and the next request rebuilds.
+        @heads.close
+        @active[-1] = @chain[-1] = @head_key = nil
+        raise
+      end
       @chain[-1] = @active.last[1]
       @candidates, @head_key = candidates, key
       # The same history a head with penalties keeps from the start.

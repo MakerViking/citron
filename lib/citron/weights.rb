@@ -94,6 +94,14 @@ module Citron
         raise RangeError, 'invalid embedding row' unless status.zero?
       end
 
+      # prefetch on a background thread; Weights.prefetch_wait waits until
+      # its reads are requested.
+      def prefetch_async(ids)
+        status = Weights.prefetch_rows_async(@data,@type,@cols,@rows,ids,ids.bytesize/4)
+        raise RangeError, 'invalid embedding row' unless status.zero?
+      end
+
+      # Unmapping (here or by the GC) first waits for a pending request.
       def close
         Weights.unmap_weights(@mapping) if @mapping
         @mapping = nil

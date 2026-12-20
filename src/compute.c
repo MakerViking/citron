@@ -52,17 +52,20 @@ struct Compute {
  * command to last), every chained submission logs host CLOCK_MONOTONIC marks
  * around its submits, host work and wait, and the Ruby side adds its own marks
  * (citron_trace_mark). Device ticks map to host time through
- * VK_KHR_calibrated_timestamps, sampled after each wait. The text log is
- * written at exit. Off by default; nothing below runs without the variable. */
+ * VK_KHR_calibrated_timestamps, sampled after each wait, on the first device
+ * that offers the CLOCK_MONOTONIC domain. The text log is written at exit and
+ * stops growing at TRACE_LOG_MAX entries (256 MiB). Off by default; nothing
+ * below runs without the variable. */
 #define TRACE_SLOTS (2 * (2 + EXTRA_COMMANDS))
+#define TRACE_LOG_MAX ((size_t)1 << 25)
 static struct {
-    int on;
+    int on, truncated;
     char path[512];
     double *log;
     size_t used, capacity;
     uint32_t contexts;
     PFN_vkGetCalibratedTimestampsKHR calibrate;
-    VkTimeDomainKHR host_domain;
+    VkDevice calibrated_device;
 } trace;
 
 static double trace_now(void) {
@@ -93,10 +96,12 @@ static void trace_dump(void) {
         }
     }
     fclose(f);
+    if (trace.truncated) fprintf(stderr, "citron: host trace stopped at %zu entries\n", trace.used);
 }
 
 static int trace_reserve(size_t n) {
     if (trace.used + n <= trace.capacity) return 1;
+    if (trace.used + n > TRACE_LOG_MAX) { trace.truncated = 1; return 0; }
     size_t capacity = trace.capacity ? 2*trace.capacity : 1 << 20;
     while (capacity < trace.used + n) capacity *= 2;
     double *log = realloc(trace.log, capacity * sizeof(double));
@@ -147,10 +152,10 @@ static void trace_record(Compute **items, const uint32_t *modes, uint32_t total,
     uint64_t stamps[2], deviation = 0;
     double offset = 0, period = c->timestamp_ns;
     int calibrated = 0;
-    if (trace.calibrate) {
+    if (trace.calibrate && c->device == trace.calibrated_device) {
         VkCalibratedTimestampInfoKHR info[2] = {
             {.sType = VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_KHR, .timeDomain = VK_TIME_DOMAIN_DEVICE_KHR},
-            {.sType = VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_KHR, .timeDomain = trace.host_domain}};
+            {.sType = VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_KHR, .timeDomain = VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR}};
         if (trace.calibrate(c->device, 2, info, stamps, &deviation) == VK_SUCCESS) {
             offset = (double)stamps[1] - stamps[0] * period;
             calibrated = 1;
@@ -165,7 +170,7 @@ static void trace_record(Compute **items, const uint32_t *modes, uint32_t total,
         uint64_t ticks[2] = {0, 0};
         double *y = x + 9 + 4*b;
         y[0] = g->trace_id; y[1] = mode; y[2] = y[3] = 0;
-        if (calibrated && g->host_timers &&
+        if (calibrated && g->host_timers && g->device == c->device &&
             vkGetQueryPoolResults(g->device, g->host_timers, 2*mode, 2, sizeof(ticks), ticks, sizeof(*ticks),
                                   VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
             y[2] = offset + ticks[0] * period;
@@ -190,6 +195,17 @@ static void trace_queued(Compute **groups, uint32_t count, uint32_t mode, double
     for (int k = 1; k < 6; ++k) f->marks[k] = submitted;
 }
 
+// A freed context must not stay in a queued record (a failed wait skips the flush).
+static void trace_forget(Compute *c) {
+    uint32_t kept = 0;
+    for (uint32_t i = 0; i < trace_follows; ++i) {
+        int uses = 0;
+        for (uint32_t b = 0; b < trace_follow[i].total; ++b) uses |= trace_follow[i].items[b] == c;
+        if (!uses) trace_follow[kept++] = trace_follow[i];
+    }
+    trace_follows = kept;
+}
+
 static void trace_sequence(Compute **groups, const uint32_t *ctx_modes, uint32_t total, const double marks[6]) {
     if (!trace.on) return;
     Compute *items[total];
@@ -201,7 +217,9 @@ static void trace_sequence(Compute **groups, const uint32_t *ctx_modes, uint32_t
     trace_follows = 0;
 }
 
-static int trace_calibration_supported(VkPhysicalDevice gpu) {
+// The extension and a CLOCK_MONOTONIC host domain, on the first device only.
+static int trace_calibration_supported(VkInstance instance, VkPhysicalDevice gpu) {
+    if (trace.calibrate) return 0;
     uint32_t n = 0;
     vkEnumerateDeviceExtensionProperties(gpu, NULL, &n, NULL);
     VkExtensionProperties *ext = calloc(n ? n : 1, sizeof(*ext));
@@ -212,14 +230,23 @@ static int trace_calibration_supported(VkPhysicalDevice gpu) {
         if (!strcmp(ext[i].extensionName, VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME)) found = 1;
     free(ext);
     if (!found) return 0;
-    trace.host_domain = VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR;
-    return 1;
+    PFN_vkGetPhysicalDeviceCalibrateableTimeDomainsKHR domains = (PFN_vkGetPhysicalDeviceCalibrateableTimeDomainsKHR)
+        vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceCalibrateableTimeDomainsKHR");
+    if (!domains || domains(gpu, &n, NULL) != VK_SUCCESS || !n) return 0;
+    VkTimeDomainKHR *list = calloc(n, sizeof(*list));
+    if (!list) return 0;
+    found = 0;
+    if (domains(gpu, &n, list) == VK_SUCCESS)
+        for (uint32_t i = 0; i < n; ++i) found |= list[i] == VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR;
+    free(list);
+    return found;
 }
 
 void citron_free(Compute *c) {
     if (!c) return;
     if (c->device) {
         vkDeviceWaitIdle(c->device);
+        trace_forget(c);
         vkDestroyQueryPool(c->device, c->timers, NULL);
         vkDestroyQueryPool(c->device, c->host_timers, NULL);
         vkDestroyFence(c->device, c->fence, NULL);
@@ -238,7 +265,13 @@ void citron_free(Compute *c) {
         vkFreeMemory(c->device, c->local_memory, NULL);
         vkDestroyBuffer(c->device, c->buffer, NULL);
         vkFreeMemory(c->device, c->memory, NULL);
-        if (c->owns_device) vkDestroyDevice(c->device, NULL);
+        if (c->owns_device) {
+            if (c->device == trace.calibrated_device) {
+                trace.calibrate = NULL;
+                trace.calibrated_device = VK_NULL_HANDLE;
+            }
+            vkDestroyDevice(c->device, NULL);
+        }
     }
     if (c->owns_device && c->instance) vkDestroyInstance(c->instance, NULL);
     free(c->spans);
@@ -555,15 +588,17 @@ int citron_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t le
         const char *extensions[2];
         uint32_t extension_count = 0;
         if (cooperative) extensions[extension_count++] = VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME;
-        int calibrate = citron_trace_enabled() && timestamps && trace_calibration_supported(gpu);
+        int calibrate = citron_trace_enabled() && timestamps && trace_calibration_supported(c->instance, gpu);
         if (calibrate) extensions[extension_count++] = VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME;
         VkDeviceCreateInfo di = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
             .queueCreateInfoCount = 1, .pQueueCreateInfos = &qi, .pNext = &v13,
             .enabledExtensionCount = extension_count, .ppEnabledExtensionNames = extensions};
         CHECK(vkCreateDevice(gpu, &di, NULL, &c->device));
         vkGetDeviceQueue(c->device, family, 0, &c->queue);
-        if (calibrate)
+        if (calibrate) {
             trace.calibrate = (PFN_vkGetCalibratedTimestampsKHR)vkGetDeviceProcAddr(c->device, "vkGetCalibratedTimestampsKHR");
+            trace.calibrated_device = c->device;
+        }
     }
     c->family = family;
     if (bytes > props.limits.maxStorageBufferRange) { rc = VK_ERROR_FEATURE_NOT_PRESENT; goto fail; }
@@ -1190,7 +1225,8 @@ int citron_run_draft(Compute *c, uint32_t inject_mode) {
 // only for the drafter. The restore runs on the device while the host builds
 // the proposals; the queue still orders it after the forecast and before the
 // next verification, exactly as when it is submitted with that verification.
-int citron_run_draft_follow(Compute *c, uint32_t inject_mode, Compute **groups, uint32_t count, uint32_t mode) {
+int citron_run_draft_follow(Compute *c, uint32_t inject_mode, Compute **groups, uint32_t count, uint32_t mode,
+                            int (*work)(void *, int), void *arg) {
     if ((inject_mode && inject_mode != 2 && inject_mode != 3) || !count || count > TRACE_FOLLOW || mode < 2 || mode >= 2 + EXTRA_COMMANDS)
         return VK_ERROR_INITIALIZATION_FAILED;
     VkCommandBuffer draft[2], follow[count];
@@ -1209,12 +1245,19 @@ int citron_run_draft_follow(Compute *c, uint32_t inject_mode, Compute **groups, 
     VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = n, .pCommandBuffers = draft};
     if ((rc = vkQueueSubmit(c->queue, 1, &submit, c->fence)) != VK_SUCCESS) return rc;
     if (trace.on) follow_marks[0] = marks[1] = marks[2] = marks[3] = marks[4] = trace_now();
-    submit.commandBufferCount = count;
-    submit.pCommandBuffers = follow;
-    rc = vkQueueSubmit(c->queue, 1, &submit, VK_NULL_HANDLE);
+    // work(arg, 0): the drafter is queued; work(arg, 1): so are the groups.
+    // The caller drops what each submission consumed only once it is queued.
+    int failed = work && work(arg, 0);
+    if (!failed) {
+        submit.commandBufferCount = count;
+        submit.pCommandBuffers = follow;
+        rc = vkQueueSubmit(c->queue, 1, &submit, VK_NULL_HANDLE);
+        if (rc == VK_SUCCESS && work) failed = work(arg, 1);
+    }
     if (trace.on) follow_marks[1] = follow_marks[2] = follow_marks[3] = follow_marks[4] = follow_marks[5] = trace_now();
-    // On a failed second submit the drafter still completes before the caller unwinds.
+    // On any failure after the first submit the drafter still completes before the caller unwinds.
     VkResult waited = vkWaitForFences(c->device, 1, &c->fence, VK_TRUE, UINT64_MAX);
+    if (failed) return rc == VK_SUCCESS ? waited : rc;
     if (trace.on && rc == VK_SUCCESS && waited == VK_SUCCESS) {
         marks[5] = trace_now();
         uint32_t modes[2] = {inject_mode, 0};

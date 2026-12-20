@@ -511,12 +511,16 @@ module Citron
       @pending = nil
     end
 
-    # Hand the deferred restore to a caller that queues it now (behind the
-    # drafter, Compute.run_draft_follow): [chain, trunk groups, mode], or nil.
-    def take_deferred_restore
-      return unless @deferred_restore
-      restore, @deferred_restore = @deferred_restore, nil
-      [@chain, @active.size-1, restore]
+    # The deferred restore for a caller that queues it behind the drafter
+    # (Compute.run_draft_follow): [chain, trunk groups, mode], or nil. The
+    # caller calls restore_queued once it is submitted; until then the next
+    # run still owns it.
+    def deferred_restore
+      [@chain, @active.size-1, @deferred_restore] if @deferred_restore
+    end
+
+    def restore_queued
+      @deferred_restore = nil
     end
 
     def step(id)

@@ -7,16 +7,18 @@ module Citron
     # For greedy decoding, estimate the chance of reaching each proposal and
     # trade the expected committed prefix against the relative round cost.
     #
-    # Greedy rounds price widths by the table alone. Learning each width's cost
-    # from the clock (as SampledWindow does) locks in: a width's estimate only
-    # moves when that width is chosen, so widths first timed during a slow
-    # start (the first round after prefill takes 28-45 ms instead of 12 ms in
-    # about half of the 64K runs) stay overpriced and are never retried, and the
-    # window settles on one width whatever the confidences say (4 proposals in
-    # 101 of 112 rounds at 64K English, 8% fewer tokens/s). The table matches the
-    # measured 6900 XT rounds within 0.02 at 4K and 64K, and without the clock
-    # the window is a function of the draft confidences and the accept history,
-    # so a greedy run repeats its rounds exactly.
+    # On the 6900 XT, greedy rounds price widths by the table alone. Learning
+    # each width's cost from the clock (as SampledWindow does) locks in: a
+    # width's estimate only moves when that width is chosen, so widths first
+    # timed during a slow start (the first round after prefill takes 28-45 ms
+    # instead of 12 ms in about half of the 64K runs) stay overpriced and are
+    # never retried, and the window settles on one width whatever the
+    # confidences say (4 proposals in 101 of 112 rounds at 64K English, 8%
+    # fewer tokens/s). The table matches the measured 6900 XT rounds within
+    # 0.02 at 4K and 64K, and without the clock the window is a function of the
+    # draft confidences and the accept history, so a greedy run repeats its
+    # rounds exactly. Any other table (the 7900 XTX one, which this card cannot
+    # measure) keeps the clock-learned costs unchanged.
     class AdaptiveWindow
       # Relative round costs, including drafting.
       # The matrix-core table is seeded from the 7900 XTX Q4 width replay, where
@@ -28,12 +30,14 @@ module Citron
       attr_reader :shortened, :lengthened
 
       # Policy state for CITRON_WINDOW_TRACE.
-      def trace_state = {unit: @unit, cost: @cost&.dup, hits: @hits.map { |v| v.round(3) }, seen: @seen.map { |v| v.round(3) }}
+      def trace_state = {unit: @unit, cost: @cost.dup, hits: @hits.map { |v| v.round(3) }, seen: @seen.map { |v| v.round(3) }}
 
-      def initialize(relative_cost = Compute.matrix? ? RELATIVE_COST : RDNA2_RELATIVE_COST)
-        @relative_cost = relative_cost
+      # clock: learn each width's whole-round cost from the measured seconds.
+      def initialize(relative_cost = Compute.matrix? ? RELATIVE_COST : RDNA2_RELATIVE_COST, clock: relative_cost != RDNA2_RELATIVE_COST)
+        @relative_cost, @clock = relative_cost, clock
         @hits = Array.new(8,0.0)
         @seen = Array.new(8,0.0)
+        @cost = Array.new(8)
         @rounds = @shortened = @lengthened = 0
       end
 
@@ -57,6 +61,12 @@ module Citron
       end
 
       def observe(accepted,seconds)
+        if @clock
+          n = @selected.size
+          unit = seconds/@relative_cost.fetch(n)
+          @unit = @unit ? 0.9*@unit+0.1*unit : unit
+          @cost[n] = 0.8*cost(n)+0.2*seconds
+        end
         @rounds += 1
         @hits.map! { |v| v*0.97 }
         @seen.map! { |v| v*0.97 }
@@ -74,7 +84,7 @@ module Citron
       private
 
       def bucket(p) = [(p*8).to_i,7].min
-      def cost(n) = @relative_cost.fetch(n)
+      def cost(n) = @clock ? @cost[n] || @unit*@relative_cost.fetch(n) : @relative_cost.fetch(n)
 
       # Learned chance that a reached row of this confidence is accepted; the
       # prior counts the confidence itself as six observations.
@@ -117,9 +127,10 @@ module Citron
       MAX_PLAIN = 256
       attr_reader :fallbacks
 
-      def initialize(*)
-        super
-        @cost = Array.new(8)
+      # Sampled rounds are weighed against plain steps in seconds, so they always
+      # learn round costs from the clock.
+      def initialize(relative_cost = Compute.matrix? ? RELATIVE_COST : RDNA2_RELATIVE_COST)
+        super(relative_cost, clock: true)
         @selected = []
         @plain_left = @probe_left = @fallbacks = 0
         @backoff = MIN_PLAIN
@@ -176,10 +187,6 @@ module Citron
         @draft_tokens = ema(@draft_tokens,accepted+1)
         @draft_seconds = ema(@draft_seconds,seconds)
         @probe_left -= 1 if @probe_left.positive?
-        n = @selected.size
-        unit = seconds/@relative_cost.fetch(n)
-        @unit = @unit ? 0.9*@unit+0.1*unit : unit
-        @cost[n] = 0.8*cost(n)+0.2*seconds
         super
       end
 
@@ -209,10 +216,6 @@ module Citron
       private
 
       def ema(old,value) = old ? (1-RATE_ALPHA)*old+RATE_ALPHA*value : value
-
-      # Sampled rounds are weighed against plain steps in seconds, so each
-      # width learns its whole-round cost from the clock.
-      def cost(n) = @cost[n] || @unit*@relative_cost.fetch(n)
     end
 
     # Chooses, before each round and from the history alone, between drafting
@@ -306,12 +309,24 @@ module Citron
       def trace_state = {draft_tokens: @draft_tokens, draft_cost: @draft_cost, bin: @bin}
     end
 
-    # CITRON_WINDOW_TRACE=PATH writes one JSON line per round (opt-in diagnostics).
+    # CITRON_WINDOW_TRACE=PATH writes one JSON line per round (opt-in
+    # diagnostics). The lines hold token ids, so the file holds the generated
+    # text (and copied prompt text); it is truncated at start and not rotated.
     def self.trace
       return @trace if defined?(@trace)
       path = ENV['CITRON_WINDOW_TRACE']
       require 'json' if path
       @trace = path && File.open(path,'w').tap { |f| f.sync = true }
+    end
+
+    # JSON has no NaN or infinity; log them as null instead of failing the round.
+    def self.finite(v)
+      case v
+      when Float then v.finite? ? v : nil
+      when Array then v.map { finite(_1) }
+      when Hash then v.transform_values { finite(_1) }
+      else v
+      end
     end
 
     def self.decode(v, handle, vocab, anchor, limit, capacity, width, sampling, rng, draft_rng, confidence, adaptive, lookup: nil)
@@ -378,9 +393,9 @@ module Citron
         Compute.trace_mark(37) if Compute::TRACE
         round_seconds = Process.clock_gettime(Process::CLOCK_MONOTONIC)-round_start if adaptive
         if (tr = DFlash2.trace)
-          tr.puts JSON.generate({pos: pos, anchor: anchor, kind: copied ? 'lookup' : 'draft', n: proposals.size, good: good,
+          tr.puts JSON.generate(finite({pos: pos, anchor: anchor, kind: copied ? 'lookup' : 'draft', n: proposals.size, good: good,
             ids: copied || @trace_drafted, conf: copied ? nil : @trace_conf, sec: round_seconds, next: next_id,
-            window: adaptive&.trace_state, lookup: lookup&.trace_state})
+            window: (adaptive.trace_state if adaptive), lookup: lookup&.trace_state}))
         end
         if copied
           lookup.observe(proposals.size,good)
@@ -401,6 +416,8 @@ module Citron
 
     # behind: the verifier, whose deferred restore runs during the proposals.
     def self.propose(handle,pos,anchor,width,sampling,rng,min_confidence,adaptive=nil,behind:nil)
+      # Only greedy adaptive rounds record their drafts; no other round reuses them.
+      @trace_drafted = @trace_conf = nil if trace
       raw = behind ? handle.lattice(pos,anchor,behind:behind) : handle.lattice(pos,anchor)
       Compute.trace_mark(32) if Compute::TRACE
       predecessor = 0

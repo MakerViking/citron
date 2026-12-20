@@ -41,9 +41,13 @@ module Citron
       plan
     end
 
-    # One unjoined grid per range.
-    def self.record(ctx, kernel, ranges)
+    # One unjoined grid per range. Every range must lie inside the bound
+    # buffer (limit words): the grid reads [offset, offset+words).
+    def self.record(ctx, kernel, ranges, limit)
       ranges.each do |offset,words|
+        unless offset >= 0 && words.positive? && offset+words <= limit && offset+words < 2**32
+          raise RangeError, "prefetch range #{offset}+#{words} words outside a #{limit}-word buffer"
+        end
         Compute.record_grid_unjoined(ctx,kernel,[offset,words,0,0].pack('L4').ljust(64,"\0"),GROUPS,1,1)
       end
     end

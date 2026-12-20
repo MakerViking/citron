@@ -232,7 +232,7 @@ module Citron
 
     def prefetch_plan(ops) = @prefetch_kernel ? Prefetch.plan(ops,prefetch_weights) : {}
 
-    def record_prefetch(ctx, ranges) = Prefetch.record(ctx,@prefetch_kernel,ranges)
+    def record_prefetch(ctx, ranges) = Prefetch.record(ctx,@prefetch_kernel,ranges,arena_bytes/4)
 
     def record_scalar_grids(ctx)
       plan = prefetch_plan(@dispatches.map { |_,_,params,independent| [params,independent] })

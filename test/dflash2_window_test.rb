@@ -285,6 +285,27 @@ class DFlash2WindowTest < Minitest::Test
     def state_bytes = 0
   end
 
+  # Greedy choices on the 6900 XT table, with a normal or a slow first round
+  # (the slow start that used to lock the window on one width).
+  def greedy_choices(cost, first_seconds, **options)
+    rounds = Random.new(3).then { |r| Array.new(300) { [Array.new(7) { r.rand }, r.rand(8)] } }
+    jitter = Random.new(5)
+    window = Citron::DFlash2::AdaptiveWindow.new(cost, **options)
+    rounds.each_with_index.map do |(confidences, match), i|
+      n = window.choose(confidences, 0.35)
+      window.observe([n, match].min, i.zero? ? first_seconds : 0.01*cost[n]*(0.5+jitter.rand))
+      n
+    end
+  end
+
+  def test_greedy_choice_ignores_round_seconds_on_the_rdna2_table
+    assert_equal greedy_choices(COST, 0.01), greedy_choices(COST, 0.045)
+    # The clock-learned costs (kept for the 7900 XTX table) do see the slow start.
+    refute_equal greedy_choices(COST, 0.01, clock: true), greedy_choices(COST, 0.045, clock: true)
+    xtx = Citron::DFlash2::AdaptiveWindow::RELATIVE_COST
+    refute_equal greedy_choices(xtx, 0.01), greedy_choices(xtx, 0.045)
+  end
+
   def test_server_passes_the_policy_of_the_request
     policies = []
     decode = ->(*args, &_) { policies << args[11] }

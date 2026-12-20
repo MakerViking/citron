@@ -101,8 +101,8 @@ module Citron
         raise RangeError, 'invalid embedding row' unless status.zero?
       end
 
+      # Unmapping (here or by the GC) first waits for a pending request.
       def close
-        Weights.prefetch_wait
         Weights.unmap_weights(@mapping) if @mapping
         @mapping = nil
       end

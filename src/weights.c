@@ -25,7 +25,14 @@ void *citron_map_weights(int fd, size_t bytes) {
     void *base = mmap(NULL, bytes, PROT_READ, MAP_PRIVATE, fd, 0);
     return base == MAP_FAILED ? NULL : base;
 }
-void citron_unmap_weights(void *base, size_t bytes) { munmap(base, bytes); }
+static void advise_pending(const uint8_t *base, size_t bytes);
+
+// Also called from the GC's free function, so it waits only on the worker,
+// which never needs the Ruby VM.
+void citron_unmap_weights(void *base, size_t bytes) {
+    advise_pending(base, bytes);
+    munmap(base, bytes);
+}
 
 // Start reading rows that are not in the page cache. File reads overlap
 // across rows; large batches also spread the system calls over threads.
@@ -55,7 +62,31 @@ static pthread_cond_t advise_wake = PTHREAD_COND_INITIALIZER, advise_idle = PTHR
 static const uint8_t *advise_table;
 static size_t advise_stride;
 static uint32_t *advise_ids;
-static int advise_count, advise_busy, advise_started;
+// advise_started: 0 not yet, 1 running, -1 could not start (stay synchronous).
+static int advise_count, advise_busy, advise_started, advise_forks;
+
+/* A forked child has no worker. Hold the lock across fork so the child copies
+ * a consistent state, then reset it there: the next request starts a fresh
+ * worker, and nothing waits for requests the child never sent. */
+static void advise_prepare(void) { pthread_mutex_lock(&advise_lock); }
+static void advise_parent(void) { pthread_mutex_unlock(&advise_lock); }
+static void advise_child(void) {
+    free(advise_ids);
+    advise_ids = NULL;
+    advise_busy = advise_started = 0;
+    pthread_mutex_init(&advise_lock, NULL);
+    pthread_cond_init(&advise_wake, NULL);
+    pthread_cond_init(&advise_idle, NULL);
+}
+
+// Wait while a request into [base, base+bytes) is still being issued.
+static void advise_pending(const uint8_t *base, size_t bytes) {
+    uintptr_t start = (uintptr_t)base;
+    pthread_mutex_lock(&advise_lock);
+    while (advise_busy && (uintptr_t)advise_table - start < bytes)
+        pthread_cond_wait(&advise_idle, &advise_lock);
+    pthread_mutex_unlock(&advise_lock);
+}
 
 static void *advise_worker(void *unused) {
     (void)unused;
@@ -96,15 +127,18 @@ int citron_prefetch_rows_async(const uint8_t *table, int type, int cols, uint32_
     memcpy(copy, ids, (size_t)count * sizeof(*ids));
     pthread_mutex_lock(&advise_lock);
     while (advise_busy) pthread_cond_wait(&advise_idle, &advise_lock);
-    if (!advise_started) {
-        pthread_t thread;
-        pthread_attr_t attr;
-        pthread_attr_init(&attr);
-        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-        pthread_attr_setstacksize(&attr, 1 << 16);
-        advise_started = pthread_create(&thread, &attr, advise_worker, NULL) == 0;
-        pthread_attr_destroy(&attr);
-        if (!advise_started) {
+    if (!advise_forks) advise_forks = pthread_atfork(advise_prepare, advise_parent, advise_child) == 0 ? 1 : -1;
+    if (advise_started <= 0) {
+        if (!advise_started && advise_forks > 0) {
+            pthread_t thread;
+            pthread_attr_t attr;
+            pthread_attr_init(&attr);
+            pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+            pthread_attr_setstacksize(&attr, 1 << 16);
+            advise_started = pthread_create(&thread, &attr, advise_worker, NULL) == 0 ? 1 : -1;
+            pthread_attr_destroy(&attr);
+        }
+        if (advise_started <= 0) {
             pthread_mutex_unlock(&advise_lock);
             advise_rows(table, stride, copy, count);
             free(copy);

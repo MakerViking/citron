@@ -252,6 +252,10 @@ module Citron
         head = [graph,ctx,arena]
       end
       head
+    rescue Exception
+      # The previous head is already freed; leave no half-built one behind.
+      close
+      raise
     end
 
     def close
@@ -341,7 +345,6 @@ module Citron
       rescue Exception
         # open freed the previous head before building this one: forget it,
         # so nothing submits a freed context and the next request rebuilds.
-        @heads.close
         @active[-1] = @chain[-1] = @head_key = nil
         raise
       end

@@ -457,7 +457,8 @@ int citron_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t le
     c->timestamp_ns = timestamps ? props.limits.timestampPeriod : 0;
     // CITRON_PROFILE_EDGE=1: one timestamp pair per command buffer (first
     // dispatch to end) instead of one per dispatch, which adds no stalls.
-    c->edge = getenv("CITRON_PROFILE_EDGE") && getenv("CITRON_PROFILE_EDGE")[0] == '1';
+    const char *edge = getenv("CITRON_PROFILE_EDGE");
+    c->edge = edge && edge[0] == '1';
     if (timestamps && (profile_decode || getenv("CITRON_PROFILE") || c->profile_mode)) {
         VkQueryPoolCreateInfo query = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
             .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = MAX_TIMESTAMPS};
@@ -738,12 +739,20 @@ void citron_output(Compute *c, uint64_t offset, uint32_t bytes) {
  * device slot. CITRON_COPY_TO_HOST reads back instead. CITRON_COPY_DEFER
  * leaves the transfer unordered against the following dispatches until
  * citron_transfer_join, so the copy can overlap independent compute. */
-void citron_copy_host(Compute *c, uint64_t host, uint64_t device, uint32_t bytes, uint32_t flags) {
-    VkBuffer target = device >> 32 ? c->workspace : c->local_buffer;
+// The buffer holding device address [device, device+bytes) (bit 32 selects
+// the workspace), or VK_NULL_HANDLE when the range is empty or out of bounds.
+static VkBuffer device_range(Compute *c, uint64_t device, uint32_t bytes, uint32_t *offset) {
+    VkBuffer buffer = device >> 32 ? c->workspace : c->local_buffer;
     uint32_t limit = device >> 32 ? c->workspace_bytes : c->bytes;
-    uint32_t offset = (uint32_t)device;
-    if (c->spans || device >> 33 || !target || !bytes || host > c->mapped_bytes || bytes > c->mapped_bytes - host ||
-        offset > limit || bytes > limit - offset) { c->invalid_transfer = 1; return; }
+    *offset = (uint32_t)device;
+    if (device >> 33 || !buffer || !bytes || *offset > limit || bytes > limit - *offset) return VK_NULL_HANDLE;
+    return buffer;
+}
+
+void citron_copy_host(Compute *c, uint64_t host, uint64_t device, uint32_t bytes, uint32_t flags) {
+    uint32_t offset;
+    VkBuffer target = device_range(c, device, bytes, &offset);
+    if (c->spans || !target || host > c->mapped_bytes || bytes > c->mapped_bytes - host) { c->invalid_transfer = 1; return; }
     if (flags & CITRON_COPY_TO_HOST) {
         VkBufferCopy copy = {offset, host, bytes};
         memory_barrier(c->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -842,13 +851,9 @@ int citron_bind_shared_buffer(Compute *dst, uint32_t binding, Compute *src) {
 }
 
 void citron_link(Compute *dst, Compute *src, uint64_t input, uint64_t output, uint32_t bytes) {
-    VkBuffer source = output >> 32 ? src->workspace : src->local_buffer;
-    VkBuffer target = input >> 32 ? dst->workspace : dst->local_buffer;
-    uint32_t from=(uint32_t)output, to=(uint32_t)input;
-    uint32_t from_limit = output >> 32 ? src->workspace_bytes : src->bytes;
-    uint32_t to_limit = input >> 32 ? dst->workspace_bytes : dst->bytes;
-    if (output >> 33 || input >> 33 || !source || !target || !bytes || from > from_limit || bytes > from_limit - from ||
-        to > to_limit || bytes > to_limit - to) { dst->invalid_transfer = 1; return; }
+    uint32_t from, to;
+    VkBuffer source = device_range(src, output, bytes, &from), target = device_range(dst, input, bytes, &to);
+    if (!source || !target) { dst->invalid_transfer = 1; return; }
     // The input is already in place: one barrier orders the producer's writes
     // before this group's dispatches and its input uploads (citron_inputs)
     // after the earlier reads of the bytes they replace.

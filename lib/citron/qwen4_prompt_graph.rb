@@ -18,7 +18,7 @@ module Citron
       sections = looped ? [[0...12,1],[12...28,3],[28...40,1]] : [[layers,1]]
       groups = []
       # The workspace output address of the last group built (see build_slice).
-      handoff = []
+      handoff = nil
       sections.each do |section,visits|
         slices = []
         section.each do |layer|
@@ -29,7 +29,11 @@ module Citron
           slices.last << layer
         end
         anchor = groups.last
-        slices = slices.flat_map { |slice| build_slice(model,slice,capacity,batch,options,visits,handoff) }
+        slices = slices.flat_map do |slice|
+          built = build_slice(model,slice,capacity,batch,options,visits,handoff)
+          handoff = handoff_of(built,visits)
+          built
+        end
         slices.transpose.each_with_index do |pass,i|
           if i.positive?
             # The entry uses the prelude output. All four mixers read the previous pass's exit.
@@ -45,14 +49,15 @@ module Citron
     end
 
     # A single-visit group with a shared workspace places its input where the
-    # previous group left its output, so the link between them copies nothing.
-    def self.build_slice(model,slice,capacity,batch,options,visits,handoff=[])
+    # previous group left its output (input_at), so the link between them
+    # copies nothing.
+    def self.build_slice(model,slice,capacity,batch,options,visits,input_at)
       copies = []
       split = (slice.size+1)/2
       begin
         visits.times do |pass|
           # Later visits share weights and reserve their state after the previous visit.
-          args = visits == 1 && handoff.last ? options.merge(input_at:handoff.last) : options
+          args = visits == 1 && input_at ? options.merge(input_at:input_at) : options
           if pass.positive?
             args = options.merge(pass:pass,owner:copies.first,start:copies.last.arena_bytes/4)
             args[:taps] = [] if options[:taps]
@@ -73,15 +78,18 @@ module Citron
         end
         if copies.size == visits
           copies.first.storage_bytes = copies.last.arena_bytes if visits > 1
-          handoff[0] = visits == 1 ? copies.last.shared_output : nil
           return [copies]
         end
       rescue RangeError => e
         raise unless e.message == 'temporary layout exceeds uint32' && slice.size > 1
       end
       raise RangeError, 'one layer exceeds the arena limit' if slice.size == 1
-      [slice.take(split),slice.drop(split)].flat_map { |half| build_slice(model,half,capacity,batch,options,visits,handoff) }
+      left = build_slice(model,slice.take(split),capacity,batch,options,visits,input_at)
+      left + build_slice(model,slice.drop(split),capacity,batch,options,visits,handoff_of(left,visits))
     end
+
+    # The input_at for the group after the built ones.
+    def self.handoff_of(built,visits) = visits == 1 ? built.last.last.shared_output : nil
 
     attr_writer :reference
 

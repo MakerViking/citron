@@ -1361,7 +1361,7 @@ module Citron
       window = ids.size <= 8
       if window
         @main.prefetch(packed)
-        @shard.prefetch_async(rows) unless prefetched
+        @shard.prefetch(rows,async:true) unless prefetched
       end
       @main.gather_packed(packed,@copies) { |bytes| arena.pointer(graph.input*4,bytes) }
       write_images(arena,graph.input,start,ids.size,media) unless media.empty?

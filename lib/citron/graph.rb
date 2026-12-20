@@ -53,15 +53,16 @@ module Citron
 
     def resident_weight_bytes
       return 0 if @owner
-      @weights.each_value.sum do |_,t,expand|
-        weight_row_bytes(t,expand) * t.dims.drop(1).reduce(1, :*)
-      end
+      @weights.each_value.sum { |_,t,expand| weight_bytes(t,expand) }
     end
+
+    def weight_bytes(t, expand) = weight_row_bytes(t,expand) * t.dims.drop(1).reduce(1, :*)
+    def weight_words(t, expand) = (weight_bytes(t,expand)+3)/4
 
     # The first word after the weights. A graph that borrows them (owner:) may
     # start its own region there.
     def weights_end
-      @weights.each_value.map { |offset,t,expand| offset + (weight_row_bytes(t,expand)*t.dims.drop(1).reduce(1,:*)+3)/4 }.max
+      @weights.each_value.map { |offset,t,expand| offset + weight_words(t,expand) }.max
     end
 
     attr_reader :zero
@@ -227,15 +228,16 @@ module Citron
     # are excluded: an interval reads only the few that the router selects.
     def prefetch_weights
       @prefetch_weights ||= @weights.each_value.reject { |_,t,_| t.name.end_with?('_exps.weight') }
-        .to_h { |offset,t,expand| [offset, (weight_row_bytes(t,expand)*t.dims.drop(1).reduce(1,:*)+3)/4] }
+        .to_h { |offset,t,expand| [offset, weight_words(t,expand)] }
     end
 
-    def prefetch_plan(ops) = @prefetch_kernel ? Prefetch.plan(ops,prefetch_weights) : {}
+    # The block returns the dispatches' [operand words, independent].
+    def prefetch_plan = @prefetch_kernel ? Prefetch.plan(yield,prefetch_weights) : {}
 
     def record_prefetch(ctx, ranges) = Prefetch.record(ctx,@prefetch_kernel,ranges,arena_bytes/4)
 
     def record_scalar_grids(ctx)
-      plan = prefetch_plan(@dispatches.map { |_,_,params,independent| [params,independent] })
+      plan = prefetch_plan { @dispatches.map { |_,_,params,independent| [params,independent] } }
       @dispatches.each_with_index do |(kernel,groups,params,independent),i|
         record_prefetch(ctx,plan[i]) if plan[i]
         if independent
@@ -252,7 +254,7 @@ module Citron
       inputs.unshift([@input*4, width*input_width*4]) unless previous
       Compute.inputs(ctx, inputs)
       record_input_transform(ctx,width)
-      plan = width <= PREFETCH_ROWS ? prefetch_plan(prompt_prefetch_ops(dispatches)) : {}
+      plan = width <= PREFETCH_ROWS ? prefetch_plan { prompt_prefetch_ops(dispatches) } : {}
       dispatches.each_with_index do |(kernel,params,groups,n,independent),i|
         record_prefetch(ctx,plan[i]) if plan[i]
         record_grid(ctx,kernel,params,groups,n,independent)
@@ -267,7 +269,6 @@ module Citron
     # from parameter rows in the arena; the first row has the same weights as
     # every other row of the dispatch.
     def prompt_prefetch_ops(dispatches)
-      return [] unless @prefetch_kernel
       kernels = @prompt_kernels.invert
       indirect = KERNELS.each_index.map { |k| prompt_shader(k) }
       tables = [[@prompt_base,@prompt_params]]

@@ -87,22 +87,18 @@ static VALUE gather(VALUE self, VALUE mapping, VALUE format, VALUE cols, VALUE r
                                  repeat, citron_buffer_output(dest, bytes), NUM2INT(prefetch)));
 }
 
-static VALUE prefetch(VALUE self, VALUE mapping, VALUE format, VALUE cols, VALUE rows, VALUE ids, VALUE count) {
+// async issues the requests on a background thread; Weights.prefetch_wait
+// waits until they are issued.
+static VALUE prefetch(VALUE self, VALUE mapping, VALUE format, VALUE cols, VALUE rows, VALUE ids, VALUE count,
+                      VALUE async) {
     enum ggml_type type = weight_type(format);
     int c = NUM2INT(cols), n = NUM2INT(count);
     unsigned r = NUM2UINT(rows);
     if (n < 0) rb_raise(rb_eArgError, "invalid prefetch count");
     const void *src = citron_buffer_input(mapping, product(row_bytes(type, c), r));
-    return INT2NUM(citron_prefetch_rows(src, type, c, r, citron_buffer_input(ids, n * sizeof(uint32_t)), n));
-}
-
-static VALUE prefetch_async(VALUE self, VALUE mapping, VALUE format, VALUE cols, VALUE rows, VALUE ids, VALUE count) {
-    enum ggml_type type = weight_type(format);
-    int c = NUM2INT(cols), n = NUM2INT(count);
-    unsigned r = NUM2UINT(rows);
-    if (n < 0) rb_raise(rb_eArgError, "invalid prefetch count");
-    const void *src = citron_buffer_input(mapping, product(row_bytes(type, c), r));
-    return INT2NUM(citron_prefetch_rows_async(src, type, c, r, citron_buffer_input(ids, n * sizeof(uint32_t)), n));
+    const uint32_t *list = citron_buffer_input(ids, n * sizeof(uint32_t));
+    return INT2NUM(RTEST(async) ? citron_prefetch_rows_async(src, type, c, r, list, n)
+                                : citron_prefetch_rows(src, type, c, r, list, n));
 }
 
 static void *wait_without_gvl(void *unused) {
@@ -114,7 +110,7 @@ static void *wait_without_gvl(void *unused) {
 // The worker never needs the VM and finishes its requests in bounded time,
 // so the wait has no unblocking function.
 static VALUE prefetch_wait(VALUE self) {
-    rb_thread_call_without_gvl(wait_without_gvl, NULL, NULL, NULL);
+    if (citron_prefetch_pending()) rb_thread_call_without_gvl(wait_without_gvl, NULL, NULL, NULL);
     return Qnil;
 }
 
@@ -142,8 +138,7 @@ void citron_init_weights(VALUE citron) {
     rb_define_singleton_method(mod, "map_weights", map, 2);
     rb_define_singleton_method(mod, "unmap_weights", unmap, 1);
     rb_define_singleton_method(mod, "gather_rows", gather, 9);
-    rb_define_singleton_method(mod, "prefetch_rows", prefetch, 6);
-    rb_define_singleton_method(mod, "prefetch_rows_async", prefetch_async, 6);
+    rb_define_singleton_method(mod, "prefetch_rows", prefetch, 7);
     rb_define_singleton_method(mod, "prefetch_wait", prefetch_wait, 0);
     rb_define_singleton_method(mod, "ple_rows", ple_rows, 10);
 }

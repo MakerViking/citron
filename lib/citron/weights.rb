@@ -89,15 +89,10 @@ module Citron
       end
 
       # Start page-cache reads of rows that a later gather_packed will consume.
-      def prefetch(ids)
-        status = Weights.prefetch_rows(@data,@type,@cols,@rows,ids,ids.bytesize/4)
-        raise RangeError, 'invalid embedding row' unless status.zero?
-      end
-
-      # prefetch on a background thread; Weights.prefetch_wait waits until
-      # its reads are requested.
-      def prefetch_async(ids)
-        status = Weights.prefetch_rows_async(@data,@type,@cols,@rows,ids,ids.bytesize/4)
+      # With async a background thread issues them; Weights.prefetch_wait
+      # waits until it has.
+      def prefetch(ids, async: false)
+        status = Weights.prefetch_rows(@data,@type,@cols,@rows,ids,ids.bytesize/4,async)
         raise RangeError, 'invalid embedding row' unless status.zero?
       end
 

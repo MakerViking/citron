@@ -25,12 +25,11 @@ void *citron_map_weights(int fd, size_t bytes) {
     void *base = mmap(NULL, bytes, PROT_READ, MAP_PRIVATE, fd, 0);
     return base == MAP_FAILED ? NULL : base;
 }
-static void advise_pending(const uint8_t *base, size_t bytes);
 
 // Also called from the GC's free function, so it waits only on the worker,
-// which never needs the Ruby VM.
+// which never needs the Ruby VM. A pending request may read this mapping.
 void citron_unmap_weights(void *base, size_t bytes) {
-    advise_pending(base, bytes);
+    citron_prefetch_wait();
     munmap(base, bytes);
 }
 
@@ -46,8 +45,13 @@ static void advise_rows(const uint8_t *table, size_t stride, const uint32_t *ids
     }
 }
 
+static int valid_ids(const uint32_t *ids, int count, uint32_t rows) {
+    for (int i = 0; i < count; ++i) if (ids[i] >= rows) return 0;
+    return 1;
+}
+
 int citron_prefetch_rows(const uint8_t *table, int type, int cols, uint32_t rows, const uint32_t *ids, int count) {
-    for (int i = 0; i < count; ++i) if (ids[i] >= rows) return -1;
+    if (!valid_ids(ids, count, rows)) return -1;
     advise_rows(table, ggml_row_size(type, cols), ids, count);
     return 0;
 }
@@ -57,13 +61,19 @@ int citron_prefetch_rows(const uint8_t *table, int type, int cols, uint32_t rows
  * than the page cache). Each request is a system call of a few microseconds
  * that starts a file read. Off the calling thread, the trunk input can be
  * gathered and the first groups submitted while the requests go out. */
+#define ADVISE_ROWS 256
 static pthread_mutex_t advise_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t advise_wake = PTHREAD_COND_INITIALIZER, advise_idle = PTHREAD_COND_INITIALIZER;
+static pthread_once_t advise_once = PTHREAD_ONCE_INIT;
 static const uint8_t *advise_table;
 static size_t advise_stride;
-static uint32_t *advise_ids;
-// advise_started: 0 not yet, 1 running, -1 could not start (stay synchronous).
-static int advise_count, advise_busy, advise_started, advise_forks;
+// The pending request's rows. Only the caller writes them, and only while
+// advise_count is 0, so the worker reads them without the lock.
+static uint32_t advise_ids[ADVISE_ROWS];
+// advise_count: rows of the pending request, 0 when idle (written under the
+// lock, read atomically by citron_prefetch_pending). advise_started: 0 not
+// yet, 1 running, -1 synchronous (no worker or no fork handlers).
+static int advise_count, advise_started, advise_forks;
 
 /* A forked child has no worker. Hold the lock across fork so the child copies
  * a consistent state, then reset it there: the next request starts a fresh
@@ -71,88 +81,78 @@ static int advise_count, advise_busy, advise_started, advise_forks;
 static void advise_prepare(void) { pthread_mutex_lock(&advise_lock); }
 static void advise_parent(void) { pthread_mutex_unlock(&advise_lock); }
 static void advise_child(void) {
-    // Only a request no worker has claimed yet: the child owns it.
-    free(advise_ids);
-    advise_ids = NULL;
-    advise_busy = advise_started = 0;
+    advise_count = advise_started = 0;
     pthread_mutex_init(&advise_lock, NULL);
     pthread_cond_init(&advise_wake, NULL);
     pthread_cond_init(&advise_idle, NULL);
 }
-
-// Wait while a request into [base, base+bytes) is still being issued.
-static void advise_pending(const uint8_t *base, size_t bytes) {
-    uintptr_t start = (uintptr_t)base;
-    pthread_mutex_lock(&advise_lock);
-    while (advise_busy && (uintptr_t)advise_table - start < bytes)
-        pthread_cond_wait(&advise_idle, &advise_lock);
-    pthread_mutex_unlock(&advise_lock);
+static void advise_register(void) {
+    advise_forks = pthread_atfork(advise_prepare, advise_parent, advise_child) == 0;
 }
 
 static void *advise_worker(void *unused) {
     (void)unused;
     pthread_mutex_lock(&advise_lock);
     for (;;) {
-        while (!advise_ids) pthread_cond_wait(&advise_wake, &advise_lock);
+        while (!advise_count) pthread_cond_wait(&advise_wake, &advise_lock);
         const uint8_t *table = advise_table;
         size_t stride = advise_stride;
-        uint32_t *ids = advise_ids;
         int count = advise_count;
-        // Claim the request under the lock: a fork while it is being issued
-        // must not leave the child a pointer this thread frees.
-        advise_ids = NULL;
         pthread_mutex_unlock(&advise_lock);
-        advise_rows(table, stride, ids, count);
-        free(ids);
+        advise_rows(table, stride, advise_ids, count);
         pthread_mutex_lock(&advise_lock);
-        advise_busy = 0;
+        __atomic_store_n(&advise_count, 0, __ATOMIC_RELEASE);
         pthread_cond_broadcast(&advise_idle);
     }
     return NULL;
 }
 
+static int advise_start(void) {
+    if (!advise_forks) return -1;
+    pthread_t thread;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&attr, 1 << 16);
+    int rc = pthread_create(&thread, &attr, advise_worker, NULL);
+    pthread_attr_destroy(&attr);
+    return rc == 0 ? 1 : -1;
+}
+
+// Whether read requests of the last asynchronous prefetch are still being issued.
+int citron_prefetch_pending(void) {
+    return __atomic_load_n(&advise_count, __ATOMIC_ACQUIRE) != 0;
+}
+
 // Wait until the read requests of the last asynchronous prefetch are issued.
 // Rows read afterwards are cached or in flight, never faulted in on their own.
 void citron_prefetch_wait(void) {
+    if (!citron_prefetch_pending()) return;
     pthread_mutex_lock(&advise_lock);
-    while (advise_busy) pthread_cond_wait(&advise_idle, &advise_lock);
+    while (advise_count) pthread_cond_wait(&advise_idle, &advise_lock);
     pthread_mutex_unlock(&advise_lock);
 }
 
 // citron_prefetch_rows on the background thread. Falls back to the calling
 // thread when the thread cannot start or the window is large.
 int citron_prefetch_rows_async(const uint8_t *table, int type, int cols, uint32_t rows, const uint32_t *ids, int count) {
-    for (int i = 0; i < count; ++i) if (ids[i] >= rows) return -1;
+    if (count >= ADVISE_ROWS) return citron_prefetch_rows(table, type, cols, rows, ids, count);
+    if (!valid_ids(ids, count, rows)) return -1;
     if (count <= 0) return 0;
     size_t stride = ggml_row_size(type, cols);
-    uint32_t *copy = count < 256 ? malloc((size_t)count * sizeof(*ids)) : NULL;
-    if (!copy) { advise_rows(table, stride, ids, count); return 0; }
-    memcpy(copy, ids, (size_t)count * sizeof(*ids));
+    pthread_once(&advise_once, advise_register);
     pthread_mutex_lock(&advise_lock);
-    while (advise_busy) pthread_cond_wait(&advise_idle, &advise_lock);
-    if (!advise_forks) advise_forks = pthread_atfork(advise_prepare, advise_parent, advise_child) == 0 ? 1 : -1;
-    if (advise_started <= 0) {
-        if (!advise_started && advise_forks > 0) {
-            pthread_t thread;
-            pthread_attr_t attr;
-            pthread_attr_init(&attr);
-            pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-            pthread_attr_setstacksize(&attr, 1 << 16);
-            advise_started = pthread_create(&thread, &attr, advise_worker, NULL) == 0 ? 1 : -1;
-            pthread_attr_destroy(&attr);
-        }
-        if (advise_started <= 0) {
-            pthread_mutex_unlock(&advise_lock);
-            advise_rows(table, stride, copy, count);
-            free(copy);
-            return 0;
-        }
+    while (advise_count) pthread_cond_wait(&advise_idle, &advise_lock);
+    if (!advise_started) advise_started = advise_start();
+    if (advise_started < 0) {
+        pthread_mutex_unlock(&advise_lock);
+        advise_rows(table, stride, ids, count);
+        return 0;
     }
+    memcpy(advise_ids, ids, (size_t)count * sizeof(*ids));
     advise_table = table;
     advise_stride = stride;
-    advise_ids = copy;
-    advise_count = count;
-    advise_busy = 1;
+    __atomic_store_n(&advise_count, count, __ATOMIC_RELEASE);
     pthread_cond_signal(&advise_wake);
     pthread_mutex_unlock(&advise_lock);
     return 0;
@@ -163,7 +163,7 @@ int citron_gather_rows(const uint8_t *table, int type, int cols, uint32_t rows,
     ggml_to_float_t decode = ggml_get_type_traits(type)->to_float;
     if (!decode && type != GGML_TYPE_F32) return -1;
     size_t stride = ggml_row_size(type, cols);
-    for (int i = 0; i < count; ++i) if (ids[i] >= rows) return -1;
+    if (!valid_ids(ids, count, rows)) return -1;
     // Let independent file reads overlap before consuming a speculative block.
     if (prefetch && count > 1) advise_rows(table, stride, ids, count);
     int threads = omp_get_max_threads();

@@ -15,7 +15,7 @@ class PrefetchAsyncTest < Minitest::Test
     end
   end
 
-  def request(mapping) = Citron::Weights.prefetch_rows_async(mapping,F32,COLS,ROWS,[1,7,33].pack('L*'),3)
+  def request(mapping) = Citron::Weights.prefetch_rows(mapping,F32,COLS,ROWS,[1,7,33].pack('L*'),3,true)
 
   # A forked child has no worker thread; it must not wait for the parent's.
   def test_fork_child_starts_its_own_worker

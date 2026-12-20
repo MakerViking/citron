@@ -37,7 +37,6 @@ module Citron
     # each barrier interval: the weights that the following interval reads.
     def self.plan(ops, sizes)
       cap = bytes/4
-      return {} unless cap.positive?
       intervals = [[]]
       ops.each_with_index do |(_,independent),i|
         intervals.last << i
@@ -56,11 +55,11 @@ module Citron
     # buffer (limit words): the grid reads [offset, offset+words).
     def self.record(ctx, kernel, ranges, limit)
       ranges.each do |offset,words|
-        unless offset >= 0 && words.positive? && offset+words <= limit && offset+words < 2**32
+        unless offset >= 0 && words.positive? && offset+words <= limit
           raise RangeError, "prefetch range #{offset}+#{words} words outside a #{limit}-word buffer"
         end
         # Untimed: profiles keep one timestamp slot per listed dispatch.
-        Compute.record_helper_grid(ctx,kernel,[offset,words,0,0].pack('L4').ljust(64,"\0"),GROUPS)
+        Compute.record_helper_grid(ctx,kernel,[offset,words].pack('L2').ljust(64,"\0"),GROUPS)
       end
     end
   end

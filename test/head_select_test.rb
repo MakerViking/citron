@@ -32,9 +32,30 @@ class HeadSelectTest < Minitest::Test
     assert_nil v.instance_variable_get(:@chain).last
     assert_nil v.instance_variable_get(:@active).last
     assert_nil v.instance_variable_get(:@head_key)
-    assert_equal 1, heads.closed
     v.select_head(20, sampling)
     assert_equal [:head, 20], v.instance_variable_get(:@chain).last
     assert_equal Citron::Qwen4Verifier.head_key(20, sampling), v.instance_variable_get(:@head_key)
+  end
+
+  # HeadSlot#open frees the current head first; a failed build must not
+  # leave its half-built head (and its lifetime) behind.
+  def test_head_slot_closes_a_failed_build
+    freed = []
+    graph = Object.new
+    graph.define_singleton_method(:arena_bytes) { 0 }
+    graph.define_singleton_method(:run) do |lifetime:, **|
+      lifetime.defer { freed << :new }
+      raise RangeError, 'run failed'
+    end
+    owner = Struct.new(:arena_bytes).new(1)
+    slot = Citron::HeadSlot.allocate
+    slot.instance_variable_set(:@owner, owner)
+    slot.instance_variable_set(:@build, ->(*, **) { graph })
+    old = Citron::Compute::Lifetime.new
+    old.defer { freed << :old }
+    slot.instance_variable_set(:@lifetime, old)
+    assert_raises(RangeError) { slot.open(20, nil, nil) }
+    assert_equal [:old, :new], freed
+    assert_nil slot.instance_variable_get(:@lifetime)
   end
 end

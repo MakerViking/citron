@@ -102,12 +102,14 @@ module Citron
     # before BPE, so the ids equal whole-string tokenization with the markers
     # replaced by image rows (and the GGUF has add_bos = false, so no piece gets a
     # BOS). The image spans come from this structure, never from scanning ids.
-    def tokenize(vocab, text, marker, images)
+    # A block, if given, tokenizes each piece instead (Chat.tokens for chat
+    # prompts, whose message text is marked).
+    def tokenize(vocab, text, marker, images, &tokens)
       pieces = text.split(marker, -1)
       raise ArgumentError, 'message contains a reserved media marker' unless pieces.size == images.size + 1
       ids, media = [], []
       pieces.each_with_index do |piece, i|
-        ids.concat(Vocab.tokens(vocab, piece)) unless piece.empty?
+        ids.concat(tokens ? tokens.(piece) : Vocab.tokens(vocab, piece)) unless piece.empty?
         next unless (image = images[i])
         media << Media.new(slot: ids.size, nx: image.nx, ny: image.ny, digest: image.digest)
         ids.concat(Array.new(image.rows, IMAGE_PAD))

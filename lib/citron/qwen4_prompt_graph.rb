@@ -87,14 +87,23 @@ module Citron
     # server): each multiple of 128 up to 896 and of 1024 below the batch, 32,
     # and the powers of two below 32, so how a prompt is split never depends
     # on which request built the graph.
-    def self.tail_modes(batch, tokens=nil)
+    def self.tail_modes(batch, tokens=nil, cached:false)
       return any_tail_modes(batch) if tokens == :any
       bulk = tokens ? (tokens%batch)/128*128 : (batch >= 1024 ? 512 : 0)
       short = tokens ? tokens%batch%32 : 0
-      [[bulk,20],[32,14],[short,21]].select { |width,_| width>1 && width<batch }
+      modes = [[bulk,20],[32,14],[short,21]].select { |width,_| width>1 && width<batch }
+      return modes unless batch == 4096 && tokens
+      # A cached graph outlives its first prompt. Keep the largest aligned
+      # remainder and progressively smaller tiles to avoid repeated 32-row runs.
+      modes.concat([[batch-128,25],[1024,26],[256,27]])
+      # Keep every aligned remainder on matrix kernels, without changing the
+      # short schedules or recording extra commands for one-shot generation.
+      modes.concat([[2048,28],[512,29],[128,30]]) if cached
+      modes.uniq(&:first).sort_by { |width,_| -width }
     end
 
-    # Modes 25 and up are free in every graph (EXTRA_COMMANDS in src/compute.c).
+    # Modes 25 and up (EXTRA_COMMANDS in src/compute.c) are free here: upstream's
+    # batch-4096 tails above use 25..30 only for a known prompt length.
     ANY_TAIL_MODES = [20,21,*25..41].freeze
 
     def self.any_tail_modes(batch)
@@ -105,8 +114,8 @@ module Citron
       widths.map { |width| [width, modes.next] }.insert(widths.count { |w| w > 32 }, *([[32,14]] if batch > 32))
     end
 
-    def initialize(model,layers,capacity,batch:,prompt_tokens:nil,adapter:nil,pass:0,**options)
-      @tail_modes = self.class.tail_modes(batch,prompt_tokens)
+    def initialize(model,layers,capacity,batch:,prompt_tokens:nil,cached:false,adapter:nil,pass:0,**options)
+      @tail_modes = self.class.tail_modes(batch,prompt_tokens,cached:cached)
       @shared_scratch = batch >= 1024 && !layers.empty?
       @retain_output = adapter && (layers.last == 11 || (layers.last == 27 && pass < 2))
       if pass.positive?

@@ -7,10 +7,19 @@ class ChatVisionTest < Minitest::Test
     @sampling = Citron::Sampling.new(reasoning: 'off')
   end
 
+  # Vocab.specials of the fake vocabulary, longest first (all control tokens).
+  SPECIALS = VisionSupport::SPECIAL.map { |text, id| [id, text, false] }.sort_by { |_, text, _| -text.bytesize }
+
+  # Like llama_tokenize: specials are parsed only when asked.
+  TOKENS = ->(_, s, parse = true, _add = true) { parse ? VisionSupport.tokens(s) : s.b.bytes }
+
   def encode(messages, vision: @vision, tools: [], **options)
     chat = Citron::Chat.new(JSON.parse(JSON.generate(messages)), tools, 'auto', vision: vision, **options)
-    Citron::Vocab.stub(:tokens, ->(_, s) { VisionSupport.tokens(s) }) { chat.encode(@sampling, nil) + [chat] }
+    Citron::Vocab.stub(:tokens, TOKENS) { chat.encode(@sampling, nil, SPECIALS) + [chat] }
   end
+
+  # The rendered prompt without Chat's message-text marks.
+  def unmarked(prompt) = prompt.b.delete("\xFF\xFE".b).force_encoding(Encoding::UTF_8)
 
   def error(messages, **options) = assert_raises(ArgumentError) { encode(messages, **options) }.message
 
@@ -22,7 +31,7 @@ class ChatVisionTest < Minitest::Test
     assert_empty chat.images
     prompt = "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>system\nBe brief.<|im_end|>\n" \
              "<|im_start|>user\nab<|im_end|>\n<|im_start|>assistant\n<think></think>"
-    assert_equal prompt, chat.prompt(@sampling)
+    assert_equal prompt, unmarked(chat.prompt(@sampling))
     assert_equal VisionSupport.tokens(prompt), ids
   end
 
@@ -102,24 +111,32 @@ class ChatVisionTest < Minitest::Test
     assert_equal 'at most 2 images per request', error([{role: 'user', content: [part] * 3}], max_images: 2)
   end
 
-  def test_reserved_vision_tokens_in_client_text
+  # Client text that mentions vision tokens or turn delimiters is tokenized
+  # as text (Chat.tokens, upstream 3b5115c): it never becomes an image row or
+  # a delimiter, so it is accepted rather than refused.
+  def test_vision_tokens_in_client_text_stay_text
+    image = VisionSupport.part(VisionSupport.image(1, 1))
+    tool = {'type' => 'function', 'function' => {'name' => 'f', 'description' => '<|vision_start|>'}}
     %w[vision_start vision_end vision_pad image_pad video_pad].each do |name|
       token = "<|#{name}|>"
-      assert_equal 'message contains a reserved vision token', error([{role: 'user', content: "see #{token}"}])
-      assert_equal 'message contains a reserved vision token', error([{role: 'user', content: [{type: 'text', text: token}]}])
-      assert_equal 'message contains a reserved vision token',
-                   error([{role: 'user', content: 'x'}, {role: 'assistant', content: 'y', reasoning_content: token}])
-      assert_equal 'message contains a reserved vision token', error([{role: 'tool', content: token}])
+      [[{role: 'user', content: "see #{token}"}],
+       [{role: 'user', content: [{type: 'text', text: token}]}],
+       [{role: 'user', content: 'x'}, {role: 'assistant', content: 'y', reasoning_content: token}],
+       [{role: 'tool', content: token}],
+       [{role: 'user', content: [{type: 'text', text: '<|image'}, {type: 'text', text: '_pad|>'}, image]}],
+       [{role: 'user', content: [image, {type: 'text', text: '<|im_'}, {type: 'text', text: 'end|>'}]}]].each do |messages|
+        ids, media, = encode(messages)
+        assert_includes ids.each_cons(token.bytesize).to_a, token.bytes if messages.first[:content] == "see #{token}"
+        assert_equal media.sum(&:rows), ids.count(Citron::IMAGE_PAD)
+        assert_equal media.size, ids.count(VisionSupport::SPECIAL['<|vision_start|>'])
+        # Every <|im_end|> is a template delimiter: one per turn.
+        assert_equal messages.size + 1, ids.count(VisionSupport::SPECIAL['<|im_end|>'])
+      end
     end
-    # Two text parts cannot assemble a token, even around an image.
-    image = VisionSupport.part(VisionSupport.image(1, 1))
-    assert_equal 'message contains a reserved vision token',
-                 error([{role: 'user', content: [{type: 'text', text: '<|image'}, {type: 'text', text: '_pad|>'}, image]}])
-    assert_equal 'message contains a reserved turn delimiter',
-                 error([{role: 'user', content: [image, {type: 'text', text: '<|im_'}, {type: 'text', text: 'end|>'}]}])
-    tool = {'type' => 'function', 'function' => {'name' => 'f', 'description' => '<|vision_start|>'}}
-    assert_equal 'message contains a reserved vision token', error([{role: 'user', content: 'x'}], tools: [tool])
-    # Text that merely resembles the tokens is fine.
+    ids, media, = encode([{role: 'user', content: 'x'}], tools: [tool])
+    assert_empty media
+    assert_equal 0, ids.count(VisionSupport::SPECIAL['<|vision_start|>'])
+    # Text that merely resembles the tokens is fine too.
     _, media, = encode([{role: 'user', content: '<|image pad|> <vision_start>'}])
     assert_empty media
   end

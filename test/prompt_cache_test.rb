@@ -1,4 +1,5 @@
 require 'minitest/autorun'
+require 'minitest/mock'
 require_relative '../lib/citron/prompt_cache'
 
 class PromptCacheTest < Minitest::Test
@@ -31,11 +32,11 @@ class PromptCacheTest < Minitest::Test
       @tokens.concat(ids)
       yield n,ids.size
     end
-    def transfer_kv(n, data=nil)
-      if data
+    def transfer_kv(n, data, stored_tokens=nil)
+      if stored_tokens
         @rows = data.first(n)
       else
-        @rows.first(n)
+        data.concat(@rows.first(n))
       end
     end
   end
@@ -131,6 +132,121 @@ class PromptCacheTest < Minitest::Test
     @sampling = Citron::Sampling.new
   end
 
+  def test_wide_prefill_uses_expert_geometry_not_display_name
+    # The matrix-core widths; without matrix cores (RDNA2) prefill uses 1024.
+    Citron::Compute.stub(:matrix?, true) { wide_prefill_widths }
+  end
+
+  def wide_prefill_widths
+    meta = {'general.file_type'=>23, 'general.name'=>'Bf16', 'qwen4exp.embedding_length'=>2048,
+            'qwen4exp.expert_feed_forward_length'=>512, 'qwen4exp.expert_count'=>256, 'qwen4exp.expert_used_count'=>8}
+    tensor = Struct.new(:type)
+    model = Struct.new(:metadata,:tensors).new(meta, {'blk.0.ffn_gate_exps.weight'=>tensor.new('IQ2_XXS'),
+                                                     'blk.0.ffn_down_exps.weight'=>tensor.new('IQ3_S')})
+    assert_equal 768, Citron::Qwen4.prefill_batch(32767,model:model)
+    assert_equal 4096, Citron::Qwen4.prefill_batch(32768,model:model)
+    assert_equal 4096, Citron::Qwen4.prefill_batch(262144,model:model,verifier:true)
+    assert_equal 128, Citron::Qwen4.prefill_batch(65536,model:model,looped:true)
+    meta['qwen4exp.expert_count'] = 128
+    assert_equal 512, Citron::Qwen4.prefill_batch(65536,model:model,verifier:true)
+  end
+
+  def test_vulkan_kv_chunks
+    skip unless ENV['CITRON_VULKAN_MODEL'] && defined?(Citron::Compute::Context)
+    vk = Citron::Compute
+    io = Citron::SpillFile.open
+    vk.open(4096,File.expand_path('../build/prepare.spv',__dir__)) do |ctx,arena|
+      # A final partial chunk and a nonzero file offset exercise both cursors.
+      bytes = (1..37).to_a.pack('L*')
+      arena[0,bytes.size] = bytes
+      vk.check(vk.upload(ctx))
+      vk::TransferArena.new(ctx,[[0,16]])
+      vk.transfer_kv(ctx,0,0,64,bytes.size,io.fileno,11,false)
+      assert_equal bytes,io.pread(bytes.size,11)
+      vk.transfer_kv(ctx,512,0,64,bytes.size,io.fileno,11,true)
+      assert_equal bytes,vk.transfer_kv(ctx,512,0,64,bytes.size,nil,nil,false)
+      io.truncate(11+bytes.size-1)
+      assert_raises(IOError) { vk.transfer_kv(ctx,512,0,64,bytes.size,io.fileno,11,true) }
+    end
+  ensure
+    io&.close
+  end
+
+  def test_vulkan_session_restore
+    path = ENV['CITRON_VULKAN_MODEL']
+    skip unless path && defined?(Citron::Compute::Context)
+    [:file,:ram].each do |storage|
+      c = Citron::PromptCache.new(Citron::GGUF.new(path),nil,4096,sessions:2,storage:storage)
+      # Exercise a full prompt batch and a tail before switching sessions.
+      a = Array.new(69) { |i| 100+i }
+      assert_equal 0,warm(c,a,'a')
+      target = c.instance_variable_get(:@target)
+      expected = [a.last,3].map { |id| target.step(id) }
+      assert_equal 0,warm(c,a.reverse,'b')
+      kv = c.instance_variable_get(:@parked).first.kv
+      if storage == :file
+        assert_kind_of File,kv
+        assert_equal target.kv_bytes(a.size+1),kv.size
+        refute File.exist?(kv.path)
+      else
+        assert_kind_of Array,kv
+        assert_nil c.instance_variable_get(:@spill)
+      end
+      # First restore a shorter prefix, then the live end of the sequence.
+      assert_equal a.size-1,warm(c,a,'a')
+      assert_equal expected.first,target.step(a.last)
+      assert_equal a.size-1,warm(c,a.reverse,'b')
+      assert_equal a.size,warm(c,a+[3],'a')
+      assert_equal expected.last,target.step(3)
+    ensure
+      c&.close
+    end
+  end
+
+  def test_cached_wide_tails_cover_aligned_remainders_without_changing_short_schedules
+    graph = Citron::Qwen4PromptGraph
+    [16,511,1024,4095].each do |first|
+      modes = graph.tail_modes(4096,first,cached:true)
+      widths, slots = modes.transpose
+      assert_equal widths.uniq.sort.reverse, widths
+      assert_equal slots.uniq, slots
+      short = graph.tail_modes(4096,first).select { |w,_| w < 128 }
+      assert_equal short, modes.select { |w,_| w < 128 }
+      (0...4096).step(128) do |n|
+        assert_equal 0, widths.take_while { |w| w >= 128 }.reduce(n) { |left,w| left % w }
+      end
+      assert_empty [2048,1024,512,256,128] - widths
+    end
+    refute_includes graph.tail_modes(4096,511).map(&:first), 2048
+    assert_equal graph.tail_modes(512,511), graph.tail_modes(512,511,cached:true)
+  end
+
+  # Checkpoints thin out with distance from the tail. The kept set stays valid
+  # as the tail advances, so a dropped position is never needed again, and a
+  # rewind of d tokens re-prefills at most max(SPACING, GROWTH*d) tokens.
+  def test_checkpoints_thin_out_geometrically_from_the_tail
+    spacing = Citron::PromptCache::SPACING
+    growth = Citron::PromptCache::GROWTH
+    thin = Citron::PromptCache.method(:thin_checkpoints)
+    {32 => 12, 128 => 16}.each do |blocks,limit|
+      set = []
+      tails = (1..blocks).flat_map { |i| [i*spacing-1234, i*spacing] }
+      tails.each do |tail|
+        kept = thin.(set,tail)
+        assert_empty kept - set
+        set = kept << tail
+        # Every later tail accepts the current set without changes.
+        assert_equal set - [tail], thin.(set - [tail],tail) if tail == tails.last
+      end
+      tail = tails.last
+      assert_operator set.size, :<=, limit
+      (spacing...tail).step(997) do |r|
+        nearest = ([0] + set.select { |n| n <= r }).max
+        assert_operator r-nearest, :<=, [spacing, growth*(tail-r)].max
+      end
+    end
+  end
+
   def with_cache(sessions: 4, ram_mib: 8192, target: Target, encoder: nil)
     cache = Citron::PromptCache.new(nil,nil,32768,sessions:sessions,ram_mib:ram_mib,encoder:encoder)
     @opened = []
@@ -143,6 +259,19 @@ class PromptCacheTest < Minitest::Test
   def warm(cache, ids, key=nil, reuse:true)
     cache.generate(ids,0,sampling:@sampling,seed:1,reuse:reuse,key:key)
     cache.cached_tokens
+  end
+
+  def test_wide_cached_graph_keeps_large_tails_after_a_short_first_request
+    [31,511,1025,3969].each do |tokens|
+      modes = Citron::Qwen4PromptGraph.tail_modes(4096,tokens)
+      widths, slots = modes.transpose
+      assert_equal widths.uniq.sort.reverse, widths
+      assert_includes widths, 3968
+      assert_includes widths, 1024
+      assert_includes widths, 256
+      assert_equal slots.uniq, slots
+      assert_empty slots & [Citron::Compute::SAVE_STATE,Citron::Compute::LOAD_STATE]
+    end
   end
 
   def test_four_sessions_restore_exact_rows_and_evict_the_least_recently_used

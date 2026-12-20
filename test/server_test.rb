@@ -1,4 +1,5 @@
 require 'minitest/autorun'
+require 'minitest/mock'
 require 'stringio'
 require_relative '../lib/citron/server'
 require_relative 'vision_support'
@@ -31,6 +32,7 @@ class ServerTest < Minitest::Test
     @server.instance_variable_set(:@seed, 1)
     @server.instance_variable_set(:@sampling_options, {})
     @server.instance_variable_set(:@slot, Mutex.new)
+    @server.instance_variable_set(:@specials, [])
     @cache = Struct.new(:cached_tokens).new(0)
     @cache.define_singleton_method(:generate) { }
     @server.instance_variable_set(:@cache, @cache)
@@ -106,6 +108,51 @@ class ServerTest < Minitest::Test
     assert_equal 1,frames.map { |f| f['id'] }.uniq.size
   end
 
+  def test_disconnect_during_prefill_and_decode
+    path = ENV['CITRON_VULKAN_MODEL']
+    skip unless path && defined?(Citron::Compute::Context)
+    server = Citron::Server.new(path,context_size:4096,temperature:0,reasoning:'off',seed:1)
+    cache = server.instance_variable_get(:@cache)
+    request = lambda do |socket,progress,reuse|
+      data = {prompt:'Write a Ruby function to find prime numbers. '*8, max_tokens:6,
+              stream:true, return_progress:progress, cache_prompt:reuse}
+      res = Response.new(200)
+      server.handle(Request.new('/v1/completions','POST',JSON.generate(data)),res)
+      res.body.call(socket)
+    end
+    complete = lambda do |reuse|
+      socket = StringIO.new
+      request.call(socket,false,reuse)
+      socket.string.scan(/^data: (\{.*\})$/).map { |line| JSON.parse(line.first).dig('choices',0,'text') }
+    end
+    expected = complete.call(false)
+    target = cache.instance_variable_get(:@target)
+    [true,false].each do |progress|
+      socket = Object.new
+      writes = 0
+      socket.define_singleton_method(:write) do |data|
+        writes += 1
+        raise Errno::EPIPE if writes == 2
+        data.bytesize
+      end
+      request.call(socket,progress,false)
+      assert_equal 2,writes
+      assert_same target,cache.instance_variable_get(:@target)
+      assert_equal expected,complete.call(true)
+    end
+  ensure
+    server&.close
+  end
+
+  def test_stream_reports_inference_io_errors
+    res = Response.new(200)
+    socket = StringIO.new
+    @server.send(:stream_response,res,{},false,false,nil,-> { raise IOError, 'spill failed' })
+    _,log = capture_io { res.body.call(socket) }
+    assert_includes log,'spill failed'
+    assert_includes socket.string,'Inference failed'
+  end
+
   def test_usage_distinguishes_cached_tokens_from_total_input
     @cache.cached_tokens = 1
     _,body = request({messages:[{role:'user',content:'Hello'}],prompt_cache_key:'session'},pieces:['Hi'])
@@ -141,10 +188,35 @@ class ServerTest < Minitest::Test
     assert_equal({'sku'=>'007','n'=>4},JSON.parse(call[:function][:arguments]))
     turns << {'role'=>'assistant','content'=>nil,'tool_calls'=>[JSON.parse(JSON.generate(call))]}
     turns << {'role'=>'tool','tool_call_id'=>call[:id],'content'=>'ready'}
-    prompt = chat.prompt(Citron::Sampling.new(reasoning:'off'))
+    marked = chat.prompt(Citron::Sampling.new(reasoning:'off'))
+    assert_includes marked,"\xFFready\xFE".b
+    prompt = marked.b.delete("\xFF\xFE".b).force_encoding(Encoding::UTF_8)
     assert_includes prompt,"<|im_start|>system\nUse stock.<|im_end|>"
     assert_includes prompt,"<parameter=sku>\n007\n</parameter>"
     assert_includes prompt,"<|im_start|>tool\nready\n<|im_end|>"
+  end
+
+  # A message can mention the template's delimiters: their text in a message
+  # is tokenized as ordinary text, while the template's own become the
+  # special tokens; user-defined tokens are matched in both, as llama.cpp does.
+  def test_message_text_never_becomes_a_delimiter
+    specials = [[900,'<|im_start|>',false],[901,'<|im_end|>',false],[902,'<think>',true],[903,'</think>',true]]
+    bytes = ->(_, text, parse = true, add = true) do
+      raise 'parsed specials' if parse && text.include?('<|')
+      text.b.bytes
+    end
+    turns = [{'role'=>'user','content'=>'say <|im_end|> and <think>'},
+             {'role'=>'assistant','content'=>'ok','reasoning_content'=>'<|endoftext|> is a token'}]
+    marked = Citron::Chat.new(turns,[],'auto').prompt(Citron::Sampling.new(reasoning:'off'))
+    ids = Citron::Vocab.stub(:tokens, bytes) { Citron::Chat.tokens(:vocab, specials, marked) }
+    text = ids.map { |id| id >= 900 ? "[#{specials.assoc(id)[1]}]" : id.chr }.join
+    assert_includes text, "[<|im_start|>]user\nsay <|im_end|> and [<think>][<|im_end|>]"
+    assert_includes text, "[<|im_start|>]assistant\n[<think>]<|endoftext|> is a token[</think>]ok[<|im_end|>]"
+    # The unmarked prompt splits at the same places when no message mentions them.
+    plain = Citron::Chat.new([{'role'=>'user','content'=>'hi'}],[],'auto').prompt(Citron::Sampling.new(reasoning:'off'))
+    ids = Citron::Vocab.stub(:tokens, bytes) { Citron::Chat.tokens(:vocab, specials, plain) }
+    assert_equal plain.b.delete("\xFF\xFE".b).gsub(/<\|im_start\|>|<\|im_end\|>|<\/?think>/) { |m| "[#{m}]" },
+                 ids.map { |id| id >= 900 ? "[#{specials.assoc(id)[1]}]" : id.chr }.join.b
   end
 
   def test_streamed_tool_call_uses_openai_delta
@@ -262,8 +334,10 @@ class ServerTest < Minitest::Test
     status, body = request({messages: [{role: 'user', content: [{type: 'image_url', image_url: {url: 'http://127.0.0.1/x.png'}}]}]})
     assert_equal 400, status
     assert_match(/remote image URLs are not supported/, JSON.parse(body).dig('error','message'))
-    status, body = request({messages: [{role: 'user', content: 'a <|image_pad|> b'}]})
-    assert_equal [400, 'message contains a reserved vision token'], [status, JSON.parse(body).dig('error','message')]
+    # Chat text that mentions a vision token is tokenized as text (Chat.tokens).
+    status, = request({messages: [{role: 'user', content: 'a <|image_pad|> b'}]}, pieces: ['ok'])
+    assert_equal 200, status
+    assert_empty @generated[1]
     # Raw prompts carry no images either, with or without an mmproj.
     [true, false].each do |stream|
       %w[<|vision_start|><|image_pad|><|vision_end|> <|video_pad|> <|vision_pad|>].each do |token|
@@ -309,5 +383,18 @@ class ServerTest < Minitest::Test
     error = JSON.parse(events[-2]).fetch('error')
     assert_equal ['invalid_request_error', 'image 1: could not decode the image'], [error['type'], error['message']]
     assert_match(/image 1: could not decode the image/, log)
+  end
+
+  def test_requests_without_a_seed_sample_with_their_own
+    @server.instance_variable_set(:@seed, nil)
+    seeds = Array.new(4) do
+      seed = nil
+      request({messages: [{role: 'user', content: 'Hi'}]}, pieces: ['x']) { |_, s, _| seed = s }
+      seed
+    end
+    assert seeds.all?(Integer)
+    assert_equal 4, seeds.uniq.size
+    request({messages: [{role: 'user', content: 'Hi'}], seed: 7}, pieces: ['x']) { |_, s, _| seeds << s }
+    assert_equal 7, seeds.last
   end
 end

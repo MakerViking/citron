@@ -2,14 +2,29 @@
 
 ## IQ3_XXS with 65,024 input tokens in a 256K window
 
-At `96819db`, Citron processed each 65,024-token prompt from an empty cache in a 262,144-token window on one RX 7900 XTX. Rates are tokens/s from unprofiled greedy runs. Prefill covers the full prompt (`prompt eval`). Decode covers the 255 output tokens after the first. Ordinary cells are medians of four runs, DFlash2 cells one run each.
+At `595609a`, Citron processed each 65,024-token prompt from an empty cache in a 262,144-token window on one RX 7900 XTX. Rates are tokens/s from unprofiled greedy runs. Prefill covers the full prompt (`prompt eval`). Decode covers the 255 output tokens after the first. Ordinary cells are medians of four runs, DFlash2 cells one run each.
 
 | Workload | Prefill | Decode | Prefill (DFlash2) | Decode (DFlash2) |
 | --- | ---: | ---: | ---: | ---: |
-| English | 4,556.2 | 180.27 | 4,558.2 | 234.54 |
-| Python | 4,554.2 | 176.85 | 4,542.9 | 303.25 |
+| English | 4,568.3 | 178.02 | 4,565.9 | 232.34 |
+| Python | 4,571.2 | 170.48 | 4,567.3 | 304.16 |
 
-Both modes used prefill batch 4,096; DFlash2 used the Q8_0 drafter with adaptive verification. All four responses returned the three requested codes. The previous README figures were measured at `8ecd8fb`. As a same-session control on the same card, `8ecd8fb` gave 4,564.3, 176.31, 4,080.2 and 207.36 on English, and 4,557.7, 171.19, 4,094.8 and 301.38 on Python (ordinary cells again medians of four runs).
+All responses returned the three requested codes, and every response was identical to the one at `96819db`. Ordinary decode runs gave 172.7–182.5 tokens/s on English and 167.8–181.1 on Python, within the two groups described below; DFlash2 runs vary by a few percent (other Python runs on these fixes gave 294.72 and 306.41). Image support (`33e70db`) had slowed greedy DFlash2 to 214–223 tokens/s on English: its rotary positions were one more input per graph group, and each input cost a pipeline barrier per round. Since `36db7c0`, a run uploads all its inputs between one pair of barriers, and `d21ecfb` no longer copies the rotary positions at each round's commit. Prefill remains about 1% below the commit before image support (4,611–4,620 tokens/s for `5e44c20` in alternating English runs): `595609a` builds text-only rotary positions from one range, but about 60 ms of the remaining difference is still spent computing them, and the rest is spread over the GPU kernels.
+
+### Q4_K_S
+
+At `ee2e7d6`, the same runs on GSQ-RCO Q4_K_S, the 4.50-bpw K build, gave these rates. Ordinary cells are again medians of four runs, DFlash2 cells one run each.
+
+| Workload | Prefill | Decode | Prefill (DFlash2) | Decode (DFlash2) |
+| --- | ---: | ---: | ---: | ---: |
+| English | 3,906.9 | 151.66 | 3,416.0 | 210.93 |
+| Python | 3,893.6 | 151.65 | 3,407.7 | 262.41 |
+
+Its 18.09 GiB of resident weights, against 13.06 GiB for IQ3_XXS, peak the board at 22.02 GiB instead of 16.51 GiB. With less memory free, Citron's automatic prefill batch falls from 4,096 to 768, and to 512 for DFlash2. Decode reads more expert weight per token. All responses returned the three requested codes. A 261,673-token prompt also completed at the full 262,144-token window, in both modes.
+
+### Changes at `96819db`
+
+At `96819db`, the same runs gave 4,556.2, 180.27, 4,558.2 and 234.54 on English, and 4,554.2, 176.85, 4,542.9 and 303.25 on Python. Both modes used prefill batch 4,096; DFlash2 used the Q8_0 drafter with adaptive verification. All four responses returned the three requested codes. The previous README figures were measured at `8ecd8fb`. As a same-session control on the same card, `8ecd8fb` gave 4,564.3, 176.31, 4,080.2 and 207.36 on English, and 4,557.7, 171.19, 4,094.8 and 301.38 on Python (ordinary cells again medians of four runs).
 
 Single ordinary decode runs fell into two groups near 168 and 185 tokens/s on both builds: 167.9–184.6 on English and 168.1–179.3 on Python for `8ecd8fb`, and 168.8–185.0 and 167.4–185.1 for `96819db`. The ordinary decode path is unchanged; the medians differ within that spread.
 

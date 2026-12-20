@@ -18,6 +18,12 @@ static struct llama_model **handle(VALUE value) {
     return ptr;
 }
 
+const struct llama_model *citron_vocab_model(VALUE value) {
+    struct llama_model *model = *handle(value);
+    if (!model) rb_raise(rb_eIOError, "vocabulary is closed");
+    return model;
+}
+
 static const struct llama_vocab *vocabulary(VALUE value) {
     struct llama_model *model = *handle(value);
     if (!model) rb_raise(rb_eIOError, "vocabulary is closed");
@@ -41,16 +47,23 @@ static VALUE vocab_close(VALUE self, VALUE value) {
     return Qnil;
 }
 
-static VALUE tokens(VALUE self, VALUE model, VALUE text) {
+/* Vocab.tokens(model, text, parse_special = true, add_special = true): with
+ * parse_special false, the text of control tokens is tokenized as ordinary text. */
+static VALUE tokens(int argc, VALUE *argv, VALUE self) {
+    VALUE model, text, parse, add;
+    rb_scan_args(argc, argv, "22", &model, &text, &parse, &add);
+    bool parse_special = NIL_P(parse) || RTEST(parse), add_special = NIL_P(add) || RTEST(add);
     const struct llama_vocab *v = vocabulary(model);
     StringValue(text);
     long length = RSTRING_LEN(text);
     if (length > INT32_MAX) rb_raise(rb_eRangeError, "prompt too long");
-    int n = -llama_tokenize(v, RSTRING_PTR(text), length, NULL, 0, true, true);
+    if (length == 0 && !add_special) return rb_ary_new();
+    int n = -llama_tokenize(v, RSTRING_PTR(text), length, NULL, 0, add_special, parse_special);
+    if (n == 0 && !add_special) return rb_ary_new();
     if (n <= 0) rb_raise(rb_eArgError, "empty prompt");
     VALUE storage;
     llama_token *ids = RB_ALLOCV_N(llama_token, storage, n);
-    if (llama_tokenize(v, RSTRING_PTR(text), length, ids, n, true, true) != n)
+    if (llama_tokenize(v, RSTRING_PTR(text), length, ids, n, add_special, parse_special) != n)
         rb_raise(rb_eRuntimeError, "tokenization failed");
     VALUE result = rb_ary_new_capa(n);
     for (int i = 0; i < n; ++i) rb_ary_push(result, INT2NUM(ids[i]));
@@ -67,6 +80,23 @@ static VALUE piece(VALUE self, VALUE model, VALUE token) {
     VALUE result = rb_str_new(NULL, -n);
     if (llama_token_to_piece(v, id, RSTRING_PTR(result), -n, 0, false) != -n)
         rb_raise(rb_eRuntimeError, "invalid token piece");
+    return result;
+}
+
+/* The tokens whose text is matched before tokenizing, as llama.cpp does with
+ * them: [id, text, user_defined], where only user-defined ones are still matched
+ * when parse_special is false. */
+static VALUE specials(VALUE self, VALUE model) {
+    const struct llama_vocab *v = vocabulary(model);
+    VALUE result = rb_ary_new();
+    int n = llama_vocab_n_tokens(v);
+    for (int id = 0; id < n; ++id) {
+        enum llama_token_attr attr = llama_vocab_get_attr(v, id);
+        if (!(attr & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED | LLAMA_TOKEN_ATTR_UNKNOWN))) continue;
+        const char *text = llama_vocab_get_text(v, id);
+        rb_ary_push(result, rb_ary_new_from_args(3, INT2NUM(id), rb_utf8_str_new_cstr(text),
+                                                 (attr & LLAMA_TOKEN_ATTR_USER_DEFINED) ? Qtrue : Qfalse));
+    }
     return result;
 }
 
@@ -88,7 +118,8 @@ void citron_init_vocab(VALUE citron) {
     rb_undef_alloc_func(vocab_class);
     rb_define_singleton_method(mod, "open", vocab_open, 1);
     rb_define_singleton_method(mod, "close", vocab_close, 1);
-    rb_define_singleton_method(mod, "tokens", tokens, 2);
+    rb_define_singleton_method(mod, "tokens", tokens, -1);
+    rb_define_singleton_method(mod, "specials", specials, 1);
     rb_define_singleton_method(mod, "piece", piece, 2);
     rb_define_singleton_method(mod, "eog?", eog, 2);
 }

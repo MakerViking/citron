@@ -19,7 +19,7 @@ The RX 6900 XT has about half the memory bandwidth of the RX 7900 XTX (512 vs 96
 | Decode with DFlash2, English | 149.7 | **183.6** | **+23%** | 232.34 | 79% |
 | Decode with DFlash2, Python | 222.7 | **275.8** | **+24%** | 304.16 | **91%** |
 
-- **Which 7900 XTX run:** the 7900 XTX column is upstream's latest published run (`595609a`): the same 65,024-token prompts, in upstream's default 256K window, which does not fit on a 16 GiB card (this card runs them in a 65,536-token context). Against upstream's earlier `e5cbe3f` run, which used that same 65,536-token context, this card reached 90–98% of the decode speed. Upstream's commits after `1dae5ce` are not merged into this branch yet.
+- **Which 7900 XTX run:** the 7900 XTX column is upstream's latest published run (`595609a`): the same 65,024-token prompts, in upstream's default 256K window, which does not fit on a 16 GiB card (this card runs them in a 65,536-token context). Against upstream's earlier `e5cbe3f` run, which used that same 65,536-token context, this card reached 90–98% of the decode speed. Upstream's commits up to `ad5f81d` are merged (December 20, [below](#what-changed-from-upstream)); the merge left every output byte-identical and these rates within 2%.
 - **Lossless throughout:** every optimization kept the output byte-identical. Each change had to reproduce the same greedy text with and without the drafter, the same DFlash2 verification rows at every width, and the same image output before it was merged. Sampling with the drafter keeps exactly the target's distribution.
 - **Sampling with the drafter** (chat and high-temperature settings over English, code and Python 4K prompts): 196 → 239 tokens/s (+22%) since `8eb66b0`. Part of that is the [adaptive sampling window](#what-changed-from-upstream), which alone makes English chat 23% faster.
 - **Prompt processing at 16K:** 2,824 tokens/s in the first working version of the port, now about 3,970 (+40%).
@@ -42,6 +42,7 @@ These figures come from a 16K-token prompt with greedy decoding and prefill batc
 | Kernel round, Dec 18 (64K prompt, see below) | **3,540 tok/s** | 136–138 tok/s; DFlash2 **173** English, **254** Python | 172K |
 | Kernel round 2, Dec 19 (64K prompt, see below) | **3,730–3,750 tok/s** | 145–146 tok/s; DFlash2 **184** English, **276** Python | same |
 | Round 3, Dec 20 (64K prompt, see below) | **3,840–3,850 tok/s** | unchanged; DFlash2 **+15–38%** on replies that copy from the context | same |
+| Upstream merge, Dec 20 (64K prompt, see below) | **3,850–3,870 tok/s** | 145 tok/s; DFlash2 **181** English, **277** Python (+1–2%) | same |
 
 - **Context:** Citron sizes the context to the free VRAM when it starts. A desktop running on the same card uses about 1.8 GiB, which leaves room for about 53K tokens. With the display on the integrated GPU, the card is free for 213K tokens, or 172K with the drafter loaded.
 - **DFlash2 is lossless:** greedy output with the drafter is byte-identical to greedy output without it.
@@ -72,7 +73,7 @@ Round 3 (December 20) raises prompt eval on these prompts to 3,849 / 3,843 tok/s
 ## What changed from upstream
 
 **Running on RDNA2**
-- Selects any discrete AMD GPU and probes for cooperative-matrix support at startup (`Compute.matrix?`). Without matrix cores, the WMMA kernels are replaced by packed-dot kernels:
+- Selects an RX 7900 XTX if present, then a discrete RDNA3 Radeon, then any other discrete AMD GPU; the default never picks an integrated GPU. It probes for cooperative-matrix support at startup (`Compute.matrix?`). Without matrix cores, the WMMA kernels are replaced by packed-dot kernels:
   - `qwen4_routed_dot4` for routed experts;
   - butterfly reduce-scatter panels for dense prefill;
   - `qwen4_sparse_dot4` for sparse attention;
@@ -106,6 +107,13 @@ Greedy output stays byte-identical (the greedy gates, every agentic and long-con
 - **Long-context prefill:** the prompt path's pool selector (`qwen4_cutoff`) has each wave emit one contiguous segment, spreads its histograms over 16 copies and keeps four loads in flight; the RDNA2 indexer scorer reduce-scatters eight keys at a time in wave32; `qwen4_sparse_dot4` reduce-scatters its Q·K key-block sums. At 150K tokens the selector drops from 4.0 to 0.42 s of GPU time. Prefill: 64K tokens 3,668 → 3,827 tok/s (+4.7%), 150K tokens 3,410 → 3,713 (+8.9%), upstream's 65,024-token prompts 3,715 → 3,849 (+3.6%), 16K +0.6%. Every result is bit-identical to the previous kernels (checked kernel by kernel against the previous SPIR-V and by full-vocabulary logits at 135K tokens). The `sparse_dot4` sums stay identical only while RADV/ACO lowers `subgroupClusteredAdd` as it does now; after a Mesa update, rerun `BASELINE=<old spv> diagnostics/bench-qwen4-attention` and the gates.
 - VRAM: the server uses about 18 MiB more (head region and prompt tails); the fitted context with the drafter and vision projector stays at 167,936 tokens.
 - **Not done: tree verification.** Replaying captured drafter lattices against the real adaptive chain predicts at most +1.5–3.7% on English, and 0–3% over the adaptive chain even when an oracle places the extra branches at the true first rejection. That is too little for the 4–8 days it would take to make the DeltaNet and sparse-attention commits accept non-prefix rows, so verification stays a chain.
+
+**Upstream merge (December 20)**
+
+Upstream's 43 commits from `1dae5ce` to `ad5f81d` are merged. Every greedy output is byte-identical to the tree before the merge: the greedy gates with and without the drafter, every agentic fixture, the 64K and 150K prompts, image prompts, and every setting of `check-sampling-switch`. Both DFlash2 exactness checks pass. The fitted context with the drafter and vision projector stays at 167,936 tokens.
+- **Taken from upstream:** host-staged mapped buffers, one barrier pair for a graph's inputs (`Compute.inputs`), the file-backed prompt cache (`--cache-storage file`), checkpoint thinning, keeping the model resident when a client disconnects, `return_progress`, `--model-id`, a random seed per request, marked-text chat tokenization, the device ranking, and upstream's batch-4096 prompt tails for RDNA3.
+- **Kept from this branch:** the GPU vision encoder and per-row M-RoPE deltas (upstream's absolute rope-position table does not apply to them), the temporary-memory packing over every schedule (upstream fixed the same race differently), `qwen4_delta_wave` at 8 positions per group (upstream moved to 2 on the 7900 XTX), llama.cpp at `7258196` (upstream's newer pin serves its CPU image encoder), and an 8 GiB prompt cache (upstream lowered it to 1 GiB; one 100K-token session needs about 1.1 GiB).
+- **Speed** (interleaved runs against the tree before the merge, three pairs, medians; other processes used 3–5 CPU cores): prompt eval within 0.3% everywhere. Decode on upstream's 64K prompts: English 142.7 → 145.1 tok/s (+1.7%), Python 142.2 → 145.3 (+2.2%); with DFlash2 179.0 → 180.8 (+1.0%) and 273.7 → 276.8 (+1.1%). At 16K and on the rename fixture with DFlash2, decode is unchanged (+0.1–0.2%). In the server, the first request after start (10.8 → 10.9 s, it builds the graphs) and requests that switch the sampling settings (0.076 → 0.075 s median) are unchanged.
 
 **DFlash2 with sampling**
 - **Adaptive window for sampling** (`DFlash2::SampledWindow`, now the default; upstream allows the adaptive window only for greedy): before drawing each draft, the window decides whether verifying it raises the expected tokens per second. The decision uses only the confidence of that row's draft distribution, the acceptance learned per confidence bucket and the measured round costs. It never looks at the draw itself, so the window is a stopping time and the output keeps exactly the target's sampling distribution. When past rounds show drafting below 92% of the plain decode rate, it runs plain decode steps and re-probes drafting with backoff; each request measures its own drafting rate first. Greedy keeps the post-draft `AdaptiveWindow` and byte-identical output. A fixed seed no longer reproduces sampled text, because the window learns from timings; `--no-dflash2-adaptive` restores the reproducible cutoff rule, for stdin generation and, given with `--listen`, for every served request.
@@ -156,6 +164,8 @@ Install the following:
 - Git LFS and `unzip`;
 - the Ruby `webrick` gem, which the chat UI needs.
 
+To run `rake test` with Minitest 6, first run `gem install minitest minitest-mock webrick`. Minitest 5 includes `minitest/mock`.
+
 Then build:
 
 ```sh
@@ -203,12 +213,14 @@ bin/citron --listen --model "$model" --draft "$draft" --mmproj "$mmproj"
 echo 'Describe this image.' | bin/citron --model "$model" --mmproj "$mmproj" --image photo.jpg
 ```
 
-- **API:** `image_url` parts with `data:` URIs (PNG, JPEG, GIF, BMP, WebP) in user and tool messages. Remote and `file:` URLs are rejected. At most 16 images per request (the whole conversation counts, since clients resend it), 20 MiB per image, 64 MiB per request body. Vision tokens such as `<|image_pad|>` are rejected in client text, including raw `/v1/completions` prompts, which cannot carry images.
+- **API:** `image_url` parts with `data:` URIs (PNG, JPEG, GIF, BMP, WebP) in user and tool messages. Remote and `file:` URLs are rejected. At most 16 images per request (the whole conversation counts, since clients resend it), 20 MiB per image, 64 MiB per request body. Chat message text that mentions a vision token such as `<|image_pad|>` is tokenized as text, so it never becomes an image row. Raw `/v1/completions` prompts parse special tokens and cannot carry images, so vision tokens are rejected there.
 - **CLI:** each `<__media__>` in the prompt takes the next `--image`; a plain prompt without markers gets the images before its text, as with `llama-mtmd-cli`.
-- **Encoder:** on the GPU (about 0.15 s for a 640×480 photo), inside the prefill workspace, with its weights in pinned host memory (0.94 GB). It falls back to the llama.cpp CPU encoder (about 0.9 GB of RAM, always loaded) when the workspace is too small or the GPU encoder fails; after a failure the GPU encoder is tried again at the next graph build. With `CITRON_STAGING_VRAM=1` its pinned weights would be placed in VRAM, where they do not fit a 16 GB card next to the model, so it falls back to the CPU encoder. `--image-cache MIB` sets the host RAM for encoded images (default 256).
+- **Encoder:** on the GPU (about 0.15 s for a 640×480 photo), inside the prefill workspace, with its weights in pinned host memory (0.94 GB). It falls back to the llama.cpp CPU encoder (about 0.9 GB of RAM, always loaded) when the workspace is too small or the GPU encoder fails; after a failure the GPU encoder is tried again at the next graph build. `--image-cache MIB` sets the host RAM for encoded images (default 256).
 
 - **Reasoning effort:** defaults to `high`. Choose one with `--reasoning off|low|high|xhigh`. The API also accepts only these four values; other values such as `medium` are rejected.
 - **Server address:** the server binds to loopback and has no authentication.
+- **Prompt cache:** parked sessions and checkpoints use at most 8 GiB of RAM (`--cache-size MIB`). `--cache-storage file` keeps them in unlinked files in `TMPDIR` instead.
+- **Seeds and progress:** without `--seed`, each request that sets no seed samples with a random one. A streamed request with `"return_progress": true` receives prefill progress events, as llama-server sends them. `--model-id NAME` sets the model ID that the API reports.
 - **All options:** see `bin/citron --help`.
 
 ### Start and stop with one command

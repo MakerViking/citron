@@ -9,15 +9,31 @@ module Citron
   class Server
     class Timings
       attr_reader :predicted_n
+      # Called with llama.cpp's prompt_progress fields during prefill.
+      attr_accessor :on_progress
 
       def start_prompt(fresh, cached)
         @prompt_n, @cache_n = fresh, cached
         @predicted_n = 0
         @start = clock
+        @processed = cached
+        report_progress
+      end
+
+      def advance_prompt(n)
+        @processed += n
+        report_progress
       end
 
       def finish_prompt
         @decode_start = clock
+        @processed = @cache_n + @prompt_n
+        report_progress
+      end
+
+      private def report_progress
+        @on_progress&.call(total: @cache_n + @prompt_n, cache: @cache_n, processed: @processed,
+                           time_ms: (clock - @start).round)
       end
 
       def record_token
@@ -88,7 +104,8 @@ module Citron
     end
 
     def initialize(path, context_size:, draft: nil, looped: nil, langfix: false, gpu_index: nil, cache_sessions: 4, cache_ram: 8192,
-                   mmproj: nil, image_cache: 256, sampled_window: true, lookup: true, reasoning: Sampling::DEFAULT_EFFORT, seed: draft ? 42 : 1, max_output_tokens: nil, **sampling_options)
+                   cache_storage: :ram, mmproj: nil, image_cache: 256, model_id: nil, sampled_window: true, lookup: true,
+                   reasoning: Sampling::DEFAULT_EFFORT, seed: nil, max_output_tokens: nil, **sampling_options)
       @reasoning, @seed, @max_output_tokens = reasoning, seed, max_output_tokens
       @sampling_options = sampling_options
       @defaults = Sampling.new(reasoning: reasoning, draft: draft, **sampling_options)
@@ -96,7 +113,7 @@ module Citron
       Compute.gpu_index = gpu_index
       @capacity = context_size || Generation.fit_context(@model, draft: draft, looped: looped)
       Generation.validate_model(@model, @capacity)
-      @name = @model.metadata.fetch('general.name', File.basename(path, '.gguf'))
+      @name = model_id || @model.metadata.fetch('general.name', File.basename(path, '.gguf'))
       raise ArgumentError, 'image cache size must be nonnegative' if image_cache.negative?
       @embeddings = Images::EmbeddingCache.new(image_cache*1024**2)
       @embedding_width = @model.metadata.fetch('qwen4exp.embedding_length')
@@ -108,9 +125,11 @@ module Citron
       @draft, @gpu_index = draft, gpu_index
       @vocab = Vocab.open(path)
       @end_thinking = Vocab.tokens(@vocab, '</think>').fetch(0)
+      # Longest first, the order in which llama.cpp matches them.
+      @specials = Vocab.specials(@vocab).sort_by { |_, text, _| -text.bytesize }
       @tool_start, @tool_end = %w[<tool_call> </tool_call>].map { |s| Vocab.tokens(@vocab,s).fetch(0) }
-      @cache = PromptCache.new(@model,@vocab,@capacity,draft:draft,looped:looped,langfix:langfix,gpu_index:gpu_index,sessions:cache_sessions,ram_mib:cache_ram,encoder:@vision,
-                              sampled_window:sampled_window,lookup:lookup)
+      @cache = PromptCache.new(@model,@vocab,@capacity,draft:draft,looped:looped,langfix:langfix,gpu_index:gpu_index,sessions:cache_sessions,ram_mib:cache_ram,
+                               storage:cache_storage,encoder:@vision,sampled_window:sampled_window,lookup:lookup)
       @slot = Mutex.new
       @created = Time.now.to_i
     end
@@ -203,7 +222,7 @@ module Citron
        modalities: {vision: !!@vision, audio: false, video: false},
        chat_template: @model.metadata['tokenizer.chat_template'],
        chat_template_caps: {reasoning_effort_levels: Sampling::EFFORTS},
-       default_generation_settings: {n_ctx: @capacity, params: {reasoning_effort: @reasoning, seed: @seed,
+       default_generation_settings: {n_ctx: @capacity, params: {reasoning_effort: @reasoning, seed: @seed || -1,
          n_predict: @max_output_tokens || -1, temperature: @defaults.temperature, reasoning_temperature: @defaults.reasoning_temperature,
          top_k: @defaults.top_k, top_p: @defaults.top_p, min_p: @defaults.min_p,
          presence_penalty: @defaults.presence_penalty, repeat_penalty: @defaults.repetition_penalty}}}
@@ -233,6 +252,8 @@ module Citron
       raise ArgumentError, 'stream must be boolean' unless [true,false].include?(stream)
       live_timings = data.fetch('timings_per_token', false)
       raise ArgumentError, 'timings_per_token must be boolean' unless [true,false].include?(live_timings)
+      progress = data.fetch('return_progress', false)
+      raise ArgumentError, 'return_progress must be boolean' unless [true,false].include?(progress)
       options = data.slice(*SAMPLE_FIELDS).transform_keys(&:to_sym)
       options[:repetition_penalty] ||= data['repeat_penalty'] if data.key?('repeat_penalty')
       raise ArgumentError, 'sampling parameters must be numeric' unless options.values.all? { |v| v.is_a?(Numeric) }
@@ -247,7 +268,7 @@ module Citron
       sampling = Sampling.new(reasoning: effort, draft: @draft, **@sampling_options.merge(options))
       if chat
         conversation = Chat.new(data['messages'], data.fetch('tools',[]), data.fetch('tool_choice','auto'), vision: @vision)
-        ids, media = conversation.encode(sampling, @vocab)
+        ids, media = conversation.encode(sampling, @vocab, @specials)
         images = conversation.images
       else
         text = data['prompt']
@@ -267,7 +288,8 @@ module Citron
       limit = room if limit == -1 && !data.key?('max_completion_tokens')
       raise ArgumentError, 'expected a positive integer token limit' unless pre_encode || (limit.is_a?(Integer) && limit.positive?)
       limit = [room, limit].min
-      seed = data.fetch('seed', @seed)
+      # Without --seed or a seed in the request, each request samples with its own.
+      seed = data.fetch('seed') { @seed || SecureRandom.random_number(1 << 31) }
       raise ArgumentError, 'seed must be an integer' unless seed.is_a?(Integer)
       stops = data['stop'] || []
       stops = [stops] if stops.is_a?(String)
@@ -293,18 +315,24 @@ module Citron
         end
       end
       if stream
-        stream_response(res, base, chat, stream_options['include_usage'], live_timings && timings, generate)
+        stream_response(res, base, chat, stream_options['include_usage'], live_timings && timings, generate,
+                        progress && timings)
       else
         complete_response(res, base, chat, generate)
       end
     end
 
-    def stream_response(res, base, chat, include_usage, live_timings, generate)
+    def stream_response(res, base, chat, include_usage, live_timings, generate, progress = nil)
       res['Content-Type'] = 'text/event-stream'
       res['Cache-Control'] = 'no-cache'
       res.chunked = true
       res.body = proc do |socket|
-        send_event = ->(obj) { socket.write("data: #{JSON.generate(obj)}\n\n") }
+        write = lambda do |data|
+          socket.write(data)
+        rescue Errno::EPIPE, Errno::ECONNRESET, IOError
+          raise PromptCache::Cancelled
+        end
+        send_event = ->(obj) { write.call("data: #{JSON.generate(obj)}\n\n") }
         chunk = lambda do |field, value, finish, stats = nil|
           choice = chat ? {delta: field ? {field=>value} : {}} : {text: value || ''}
           event = base.merge(choices: [choice.merge(index: 0, finish_reason: finish)])
@@ -312,21 +340,34 @@ module Citron
           send_event.call(event)
         end
         chunk.call(:role, 'assistant', nil) if chat
-        reason, usage, stats = generate.call { |field,value| chunk.call(field, value, nil, live_timings && live_timings.to_h) }
+        # With return_progress, report prefill progress as llama-server does.
+        if progress
+          progress.on_progress = lambda do |fields|
+            choice = chat ? {delta: {}} : {text: ''}
+            send_event.call(base.merge(choices: [choice.merge(index: 0, finish_reason: nil)], prompt_progress: fields))
+          end
+        end
+        begin
+          reason, usage, stats = generate.call { |field,value| chunk.call(field, value, nil, live_timings && live_timings.to_h) }
+        rescue PromptCache::Cancelled
+          raise
+        rescue Images::InvalidImage => e
+          # Images are encoded after the headers went out; report the client's error.
+          warn "citron: #{e.message}"
+          send_event.call(error: {type: 'invalid_request_error', message: e.message})
+          write.call("data: [DONE]\n\n")
+          next
+        rescue StandardError => e
+          warn "citron: #{e.full_message}"
+          send_event.call(error: {type: 'server_error', message: 'Inference failed'})
+          write.call("data: [DONE]\n\n")
+          next
+        end
         chunk.call(nil,nil,reason,stats)
         send_event.call(base.merge(choices: [], usage: usage, timings: stats)) if include_usage
-        socket.write("data: [DONE]\n\n")
-      rescue Errno::EPIPE, Errno::ECONNRESET, IOError
-        # Closing the browser stream unwinds the active GPU request.
-      rescue Images::InvalidImage => e
-        # Images are encoded after the headers went out; report the client's error.
-        warn "citron: #{e.message}"
-        send_event.call(error: {type: 'invalid_request_error', message: e.message})
-        socket.write("data: [DONE]\n\n")
-      rescue StandardError => e
-        warn "citron: #{e.full_message}"
-        send_event.call(error: {type: 'server_error', message: 'Inference failed'})
-        socket.write("data: [DONE]\n\n")
+        write.call("data: [DONE]\n\n")
+      rescue PromptCache::Cancelled
+        # The client closed the stream.
       end
     end
 

@@ -5,6 +5,7 @@ typedef struct Context {
     Compute *gpu;
     struct Context *parent;
     unsigned references;
+    int transferring;
 } Context;
 
 /* The underlying Vulkan device outlives each graph that borrows it, even
@@ -38,6 +39,7 @@ static Context **handle(VALUE value) {
 static Context *context(VALUE value) {
     Context *ctx = *handle(value);
     if (!ctx) rb_raise(rb_eIOError, "Vulkan context is closed");
+    if (ctx->transferring) rb_raise(rb_eIOError, "Vulkan context busy");
     return ctx;
 }
 
@@ -74,8 +76,9 @@ static void invalidate_mapping(VALUE ctx) {
 }
 
 static VALUE close_context(VALUE self, VALUE ctx) {
-    invalidate_mapping(ctx);
     Context **ptr = handle(ctx);
+    if (*ptr) context(ctx);
+    invalidate_mapping(ctx);
     release_context(*ptr);
     *ptr = NULL;
     return Qnil;
@@ -94,8 +97,9 @@ static VALUE mapped(VALUE self, VALUE ctx) {
 static VALUE compact(VALUE self, VALUE ctx, VALUE ranges, VALUE count) {
     uint32_t n = NUM2UINT(count);
     const uint64_t *spans = citron_buffer_input(ranges, 2 * sizeof(uint64_t) * n);
+    Compute *c = gpu(ctx);
     invalidate_mapping(ctx);
-    return INT2NUM(citron_compact_staging(gpu(ctx), spans, n));
+    return INT2NUM(citron_compact_staging(c, spans, n));
 }
 
 static VALUE transfer(VALUE self, VALUE ctx, VALUE offset, VALUE bytes) {
@@ -212,6 +216,23 @@ static VALUE r_input(VALUE self, VALUE ctx, VALUE offset, VALUE bytes) {
     return Qnil;
 }
 
+// Compute.inputs(ctx, [[offset, bytes], ...]): one upload with one barrier.
+static VALUE r_inputs(VALUE self, VALUE ctx, VALUE ranges) {
+    Check_Type(ranges, T_ARRAY);
+    long n = RARRAY_LEN(ranges);
+    if (n > 16) rb_raise(rb_eArgError, "at most 16 input ranges");
+    uint64_t offsets[16];
+    uint32_t bytes[16];
+    for (long i = 0; i < n; ++i) {
+        VALUE r = rb_ary_entry(ranges, i);
+        Check_Type(r, T_ARRAY);
+        offsets[i] = NUM2ULL(rb_ary_entry(r, 0));
+        bytes[i] = NUM2UINT(rb_ary_entry(r, 1));
+    }
+    citron_inputs(gpu(ctx), offsets, bytes, (unsigned)n);
+    return Qnil;
+}
+
 static VALUE r_output(VALUE self, VALUE ctx, VALUE offset, VALUE bytes) {
     citron_output(gpu(ctx), NUM2ULL(offset), NUM2UINT(bytes));
     return Qnil;
@@ -303,17 +324,40 @@ static VALUE r_last_ticks(VALUE self, VALUE ctx, VALUE ticks, VALUE capacity) {
 }
 
 // An upload may restore a shorter common prefix from a parked session.
-static VALUE r_transfer_kv(VALUE self, VALUE ctx, VALUE offset, VALUE scratch, VALUE chunk, VALUE bytes, VALUE data) {
-    uint32_t n = NUM2UINT(bytes);
-    int upload = !NIL_P(data);
-    if (upload) {
+// Stream each layer through the same bounded staging range for RAM and file caches.
+static VALUE r_transfer_kv(VALUE self, VALUE ctx, VALUE offset, VALUE scratch, VALUE chunk, VALUE bytes,
+                           VALUE data, VALUE position, VALUE restore) {
+    Context *owner = context(ctx);
+    Compute *c = owner->gpu;
+    uint32_t start = NUM2UINT(offset), host = NUM2UINT(scratch), step = NUM2UINT(chunk), len = NUM2UINT(bytes);
+    int upload = RTEST(restore), fd = -1;
+    int64_t pos = 0;
+    if (!NIL_P(position)) {
+        fd = NUM2INT(data);
+        pos = NUM2LL(position);
+        if (fd < 0 || pos < 0 || pos > INT64_MAX - len) rb_raise(rb_eRangeError, "invalid KV file range");
+    } else if (upload) {
         Check_Type(data, T_STRING);
-        if (RSTRING_LEN(data) < n) rb_raise(rb_eArgError, "KV checkpoint is shorter than the prefix");
+        if (RSTRING_LEN(data) < len) rb_raise(rb_eArgError, "KV checkpoint is shorter than the prefix");
     } else {
-        data = rb_str_new(NULL, n);
+        data = rb_str_new(NULL, len);
     }
-    int status = citron_transfer_kv(gpu(ctx), NUM2UINT(offset), NUM2UINT(scratch), NUM2UINT(chunk), RSTRING_PTR(data), n, upload);
-    if (status) rb_raise(rb_eRuntimeError, "KV checkpoint transfer failed (%d)", status);
+    char *mapped = citron_transfer_address(c, host, step);
+    if (!mapped || !step || start > UINT32_MAX - len) rb_raise(rb_eRangeError, "invalid KV transfer range");
+    for (uint32_t i = 0; i < len;) {
+        uint32_t n = len - i < step ? len - i : step;
+        if (upload) {
+            if (fd >= 0) citron_transfer_file(fd, pos+i, mapped, n, 1, &owner->transferring);
+            else memcpy(mapped, RSTRING_PTR(data)+i, n);
+        }
+        int status = citron_transfer_kv(c, start+i, host, n, upload);
+        if (status) rb_raise(rb_eRuntimeError, "KV checkpoint transfer failed (%d)", status);
+        if (!upload) {
+            if (fd >= 0) citron_transfer_file(fd, pos+i, mapped, n, 0, &owner->transferring);
+            else memcpy(RSTRING_PTR(data)+i, mapped, n);
+        }
+        i += n;
+    }
     return data;
 }
 
@@ -363,6 +407,7 @@ void citron_init_compute(VALUE citron) {
     rb_define_singleton_method(mod, "begin_extra", r_begin_extra, 2);
     rb_define_singleton_method(mod, "run_draft", r_run_draft, 2);
     rb_define_singleton_method(mod, "input", r_input, 3);
+    rb_define_singleton_method(mod, "inputs", r_inputs, 2);
     rb_define_singleton_method(mod, "output", r_output, 3);
     rb_define_singleton_method(mod, "copy_host", r_copy_host, 5);
     rb_define_singleton_method(mod, "transfer_join", r_transfer_join, 1);
@@ -379,6 +424,6 @@ void citron_init_compute(VALUE citron) {
     rb_define_singleton_method(mod, "record_grid_unjoined", r_record_grid_unjoined, 6);
     rb_define_singleton_method(mod, "last_times", r_last_times, 3);
     rb_define_singleton_method(mod, "last_ticks", r_last_ticks, 3);
-    rb_define_singleton_method(mod, "transfer_kv", r_transfer_kv, 6);
+    rb_define_singleton_method(mod, "transfer_kv", r_transfer_kv, 8);
     rb_define_singleton_method(mod, "local_copies", r_local_copies, 3);
 }

@@ -37,18 +37,21 @@ parser = OptionParser.new do |opts|
   end
   opts.on('--model PATH', 'Target GGUF (first shard, required)') { |path| model = path }
   opts.on('--context-size N', Integer, 'Context capacity in tokens (default: up to 262144, as much as fits in free VRAM)') { |n| context_size = n }
-  opts.on('--gpu INDEX', Integer, 'Vulkan GPU index (default: an RX 7900 XTX, else the first discrete AMD GPU)') do |index|
+  opts.on('--gpu INDEX', Integer, 'Vulkan GPU index (default: an RX 7900 XTX, else a discrete RDNA3 Radeon, else another discrete AMD GPU)') do |index|
     raise OptionParser::InvalidArgument, 'GPU index must be nonnegative' if index.negative?
     gpu_index = index
   end
   opts.on('--looped FILE', 'Use the three-pass Qwen4 adapter (.safetensors, default off)') { |file| looped = file }
   opts.on('--langfix', 'Apply LangFix v4 to answer tokens (default off)') { langfix = true }
   opts.on('--draft FILE', 'Use a Q8 DFlash2 drafter (default off)') { |file| draft = file }
-  opts.on('--mmproj PATH', 'Vision projector GGUF; enables image input (default off)') { |path| mmproj = path }
+  opts.on('--mmproj PATH', 'Vision projector GGUF; enables image input (default off)') do |path|
+    raise OptionParser::InvalidArgument, 'mmproj file not found' unless File.file?(path)
+    mmproj = path
+  end
   opts.separator ''
   opts.separator 'Generation settings (request defaults with --listen)'
   opts.on('--max-output-tokens N', Integer, 'Output token cap (default remaining context)') { |n| limit = n }
-  opts.on('--seed N', Integer, 'Sampling seed (default 1, or 42 with --draft)') { |v| request_defaults[:seed] = v }
+  opts.on('--seed N', Integer, 'Sampling seed (default 1, or 42 with --draft; random per request with --listen)') { |v| request_defaults[:seed] = v }
   opts.on('--reasoning LEVEL', Citron::Sampling::EFFORTS, "Qwen4 effort: off, low, high, xhigh (default #{Citron::Sampling::DEFAULT_EFFORT})") { |v| request_defaults[:reasoning] = v }
   opts.on('--temperature N', Float, 'Sampling temperature (default 1.0, or 0.7 with reasoning off; 0 for greedy)') { |v| request_defaults[:temperature] = v }
   opts.on('--reasoning-temperature N', Float, 'Temperature during reasoning (defaults to --temperature)') { |v| request_defaults[:reasoning_temperature] = v }
@@ -63,14 +66,18 @@ parser = OptionParser.new do |opts|
     raise OptionParser::InvalidArgument, 'cache-sessions must be positive' unless v.positive?
     server_options[:cache_sessions] = v
   end
-  opts.on('--cache-ram MIB', Integer, 'Host cache payload budget in MiB (default 8192)') do |v|
-    raise OptionParser::InvalidArgument, 'cache-ram must be nonnegative' if v.negative?
+  opts.on('--cache-storage MODE', %w[file ram], 'Prompt cache storage: file or ram (default ram)') do |v|
+    server_options[:cache_storage] = v.to_sym
+  end
+  opts.on('--cache-size MIB', '--cache-ram MIB', Integer, 'Prompt cache budget in MiB (default 8192)') do |v|
+    raise OptionParser::InvalidArgument, 'cache-size must be nonnegative' if v.negative?
     server_options[:cache_ram] = v
   end
   opts.on('--image-cache MIB', Integer, 'Host RAM for encoded images in MiB (default 256)') do |v|
     raise OptionParser::InvalidArgument, 'image-cache must be nonnegative' if v.negative?
     server_options[:image_cache] = v
   end
+  opts.on('--model-id NAME', 'Model ID reported by the API (default: the GGUF general.name)') { |v| server_options[:model_id] = v }
 
   opts.separator ''
   opts.separator 'Stdin generation options'

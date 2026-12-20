@@ -28,7 +28,9 @@ module Citron
       # Leave room for the two extra passes' KV and recurrent state at 256K.
       return 128 if looped
       if tokens >= 32_768 && model &&
-         model.metadata['general.file_type'] == 23 && model.metadata['general.name'] == 'Qwen4 35B A3B GSQ-RCO' &&
+         model.metadata['general.file_type'] == 23 &&
+         model.metadata.values_at('qwen4exp.embedding_length','qwen4exp.expert_feed_forward_length',
+                                  'qwen4exp.expert_count','qwen4exp.expert_used_count') == [2048,512,256,8] &&
          model.tensors['blk.0.ffn_gate_exps.weight']&.type == 'IQ2_XXS' &&
          model.tensors['blk.0.ffn_down_exps.weight']&.type == 'IQ3_S'
         return 4096

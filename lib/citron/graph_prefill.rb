@@ -255,11 +255,18 @@ module Citron
 
     # First fit in the given order: each temporary takes the lowest offset
     # from base that no interfering, already placed temporary occupies.
-    def first_fit(order, spans, base)
+    # fixed maps temporaries to preset offsets, placed before the others.
+    def first_fit(order, spans, base, fixed = {})
       schedules = [spans,*@schedule_spans]
       locations = {}
       regions = []
       stop = base
+      fixed.sort_by(&:last).each do |addr,start|
+        finish = start+@temporary.fetch(addr)
+        regions << [start,finish,schedules.map { |s| s[addr] }]
+        locations[addr] = start
+        stop = [stop,finish].max
+      end
       order.each do |addr|
         size = @temporary.fetch(addr)
         mine = schedules.map { |s| s[addr] }

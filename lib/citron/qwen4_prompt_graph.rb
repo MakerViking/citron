@@ -17,6 +17,8 @@ module Citron
       options[:adapter] = looped if looped
       sections = looped ? [[0...12,1],[12...28,3],[28...40,1]] : [[layers,1]]
       groups = []
+      # The workspace output address of the last group built (see build_slice).
+      handoff = []
       sections.each do |section,visits|
         slices = []
         section.each do |layer|
@@ -27,7 +29,7 @@ module Citron
           slices.last << layer
         end
         anchor = groups.last
-        slices = slices.flat_map { |slice| build_slice(model,slice,capacity,batch,options,visits) }
+        slices = slices.flat_map { |slice| build_slice(model,slice,capacity,batch,options,visits,handoff) }
         slices.transpose.each_with_index do |pass,i|
           if i.positive?
             # The entry uses the prelude output. All four mixers read the previous pass's exit.
@@ -42,13 +44,15 @@ module Citron
       groups
     end
 
-    def self.build_slice(model,slice,capacity,batch,options,visits)
+    # A single-visit group with a shared workspace places its input where the
+    # previous group left its output, so the link between them copies nothing.
+    def self.build_slice(model,slice,capacity,batch,options,visits,handoff=[])
       copies = []
       split = (slice.size+1)/2
       begin
         visits.times do |pass|
           # Later visits share weights and reserve their state after the previous visit.
-          args = options
+          args = visits == 1 && handoff.last ? options.merge(input_at:handoff.last) : options
           if pass.positive?
             args = options.merge(pass:pass,owner:copies.first,start:copies.last.arena_bytes/4)
             args[:taps] = [] if options[:taps]
@@ -69,16 +73,20 @@ module Citron
         end
         if copies.size == visits
           copies.first.storage_bytes = copies.last.arena_bytes if visits > 1
+          handoff[0] = visits == 1 ? copies.last.shared_output : nil
           return [copies]
         end
       rescue RangeError => e
         raise unless e.message == 'temporary layout exceeds uint32' && slice.size > 1
       end
       raise RangeError, 'one layer exceeds the arena limit' if slice.size == 1
-      [slice.take(split),slice.drop(split)].flat_map { |half| build_slice(model,half,capacity,batch,options,visits) }
+      [slice.take(split),slice.drop(split)].flat_map { |half| build_slice(model,half,capacity,batch,options,visits,handoff) }
     end
 
     attr_writer :reference
+
+    # The output's workspace address, or nil outside the shared workspace.
+    def shared_output = @shared_scratch && @output >> 30 == 1 ? @output : nil
     attr_reader :scratch_bytes, :tail_modes
 
     # Record a full-size matrix schedule for the aligned part of a known
@@ -114,7 +122,8 @@ module Citron
       widths.map { |width| [width, modes.next] }.insert(widths.count { |w| w > 32 }, *([[32,14]] if batch > 32))
     end
 
-    def initialize(model,layers,capacity,batch:,prompt_tokens:nil,cached:false,adapter:nil,pass:0,**options)
+    def initialize(model,layers,capacity,batch:,prompt_tokens:nil,cached:false,adapter:nil,pass:0,input_at:nil,**options)
+      @input_at = input_at
       @tail_modes = self.class.tail_modes(batch,prompt_tokens,cached:cached)
       @shared_scratch = batch >= 1024 && !layers.empty?
       @retain_output = adapter && (layers.last == 11 || (layers.last == 27 && pass < 2))
@@ -212,8 +221,10 @@ module Citron
     def pack_temporaries(spans, base)
       private_end = base
       base = (1 << 30) + @scratch_prefix.values.sum(&:last) if @shared_scratch
-      order = spans.sort_by { |addr,(first,_)| [-@temporary.fetch(addr),first] }.map(&:first)
-      locations,stop = first_fit(order, spans, base)
+      fixed = {}
+      fixed[@input] = @input_at if @shared_scratch && @input_at && @input_at >= base && spans.key?(@input)
+      order = spans.sort_by { |addr,(first,_)| [-@temporary.fetch(addr),first] }.map(&:first) - fixed.keys
+      locations,stop = first_fit(order, spans, base, fixed)
       if @shared_scratch
         @scratch_bytes = (stop-(1 << 30))*4
         raise RangeError, 'scratch exceeds the storage buffer limit' if @scratch_bytes > 0xffff_ffff

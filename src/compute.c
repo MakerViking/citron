@@ -813,17 +813,22 @@ int citron_bind_shared_buffer(Compute *dst, uint32_t binding, Compute *src) {
 }
 
 void citron_link(Compute *dst, Compute *src, uint64_t input, uint64_t output, uint32_t bytes) {
-    memory_barrier(dst->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-                   VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
-                   VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
     VkBuffer source = output >> 32 ? src->workspace : src->local_buffer;
     VkBuffer target = input >> 32 ? dst->workspace : dst->local_buffer;
     uint32_t from=(uint32_t)output, to=(uint32_t)input;
+    // The input is already in place: one barrier orders the producer's writes
+    // before this group's dispatches and its input uploads (citron_inputs)
+    // after the earlier reads of the bytes they replace.
     if (source == target && from == to) {
-        memory_barrier(dst->cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_ACCESS_SHADER_WRITE_BIT,
-                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+        memory_barrier(dst->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                       VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                       VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
         return;
     }
+    memory_barrier(dst->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                   VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                   VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
     // Overlapping tensor lifetimes are packed independently in adjacent
     // groups. Vulkan copies may not overlap, so move toward the free end.
     uint32_t step = source != target ? bytes : (from > to ? from-to : to-from);

@@ -12,7 +12,7 @@ typedef struct { uint64_t device; uint32_t bytes, host; } TransferSpan;
 /* One host-visible storage arena. The caller owns offsets (in 32-bit words)
  * and records its dispatch sequence once, then updates inputs and replays it. */
 struct Compute {
-    int owns_device, profile_mode, recording_mode, wave32, cooperative;
+    int owns_device, profile_mode, recording_mode, wave32, cooperative, edge, edge_open;
     VkInstance instance;
     VkDevice device;
     VkQueue queue;
@@ -452,6 +452,9 @@ int citron_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t le
         c->profile_mode = modes[width[0] - '2'];
     }
     c->timestamp_ns = timestamps ? props.limits.timestampPeriod : 0;
+    // CITRON_PROFILE_EDGE=1: one timestamp pair per command buffer (first
+    // dispatch to end) instead of one per dispatch, which adds no stalls.
+    c->edge = getenv("CITRON_PROFILE_EDGE") && getenv("CITRON_PROFILE_EDGE")[0] == '1';
     if (timestamps && (profile_decode || getenv("CITRON_PROFILE") || c->profile_mode)) {
         VkQueryPoolCreateInfo query = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
             .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = MAX_TIMESTAMPS};
@@ -483,8 +486,19 @@ void citron_dispatch(Compute *c, const uint32_t params[4], uint32_t groups) {
     barrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
 }
 
-static void record_grid(Compute *c, uint32_t kernel, const uint32_t params[16], uint32_t groups, uint32_t batch, uint32_t depth, int join) {
+enum { GRID_JOIN = 1, GRID_UNTIMED = 2 };
+
+static void record_grid(Compute *c, uint32_t kernel, const uint32_t params[16], uint32_t groups, uint32_t batch, uint32_t depth, int flags) {
+    int join = flags & GRID_JOIN;
     int timed = c->profile_mode == c->recording_mode && c->timers && c->timed_dispatches < MAX_TIMESTAMPS / 2;
+    if (c->edge) {
+        if (timed && !c->edge_open && c->timed_dispatches == 0) {
+            vkCmdWriteTimestamp(c->cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, c->timers, 0);
+            c->edge_open = 1;
+        }
+        timed = 0;
+    }
+    if (flags & GRID_UNTIMED) timed = 0;
     if (timed) vkCmdWriteTimestamp(c->cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, c->timers, 2*c->timed_dispatches);
     vkCmdBindPipeline(c->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipelines[kernel]);
     vkCmdBindDescriptorSets(c->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c->layout, 0, 1, &c->set, 0, NULL);
@@ -495,12 +509,19 @@ static void record_grid(Compute *c, uint32_t kernel, const uint32_t params[16], 
 }
 
 void citron_record_grid(Compute *c, uint32_t kernel, const uint32_t params[16], uint32_t groups, uint32_t batch, uint32_t depth) {
-    record_grid(c,kernel,params,groups,batch,depth,1);
+    record_grid(c,kernel,params,groups,batch,depth,GRID_JOIN);
 }
 
 // The following independent dispatch provides the barrier for both grids.
 void citron_record_grid_unjoined(Compute *c, uint32_t kernel, const uint32_t params[16], uint32_t groups, uint32_t batch, uint32_t depth) {
     record_grid(c,kernel,params,groups,batch,depth,0);
+}
+
+// An unjoined helper grid outside the caller's dispatch list (weight
+// prefetch). It takes no timestamp slot, so profiles keep one slot per
+// listed dispatch; an edge span still opens at it.
+void citron_record_helper_grid(Compute *c, uint32_t kernel, const uint32_t params[16], uint32_t groups) {
+    record_grid(c,kernel,params,groups,1,1,GRID_UNTIMED);
 }
 
 void citron_record(Compute *c, uint32_t kernel, const uint32_t params[16], uint32_t groups) {
@@ -770,6 +791,11 @@ int citron_restart(Compute *c) {
 
 int citron_finish(Compute *c) {
     if (c->invalid_transfer) return VK_ERROR_INITIALIZATION_FAILED;
+    if (c->edge_open && c->profile_mode == c->recording_mode && c->timers) {
+        vkCmdWriteTimestamp(c->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, c->timers, 1);
+        c->timed_dispatches = 1;
+    }
+    c->edge_open = 0;
     barrier(c, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
     return vkEndCommandBuffer(c->cmd);
 }

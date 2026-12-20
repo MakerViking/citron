@@ -305,6 +305,14 @@ static VALUE r_record_grid(VALUE self, VALUE ctx, VALUE kernel, VALUE params, VA
     return Qnil;
 }
 
+static VALUE r_record_helper_grid(VALUE self, VALUE ctx, VALUE kernel, VALUE params, VALUE groups) {
+    citron_record_helper_grid(gpu(ctx),
+        NUM2UINT(kernel),
+        citron_buffer_input(params, 64),
+        NUM2UINT(groups));
+    return Qnil;
+}
+
 static VALUE r_record_grid_unjoined(VALUE self, VALUE ctx, VALUE kernel, VALUE params, VALUE groups, VALUE batch, VALUE depth) {
     citron_record_grid_unjoined(gpu(ctx),
         NUM2UINT(kernel),
@@ -422,6 +430,7 @@ void citron_init_compute(VALUE citron) {
     rb_define_singleton_method(mod, "record", r_record, 4);
     rb_define_singleton_method(mod, "record_grid", r_record_grid, 6);
     rb_define_singleton_method(mod, "record_grid_unjoined", r_record_grid_unjoined, 6);
+    rb_define_singleton_method(mod, "record_helper_grid", r_record_helper_grid, 4);
     rb_define_singleton_method(mod, "last_times", r_last_times, 3);
     rb_define_singleton_method(mod, "last_ticks", r_last_ticks, 3);
     rb_define_singleton_method(mod, "transfer_kv", r_transfer_kv, 8);

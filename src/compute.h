@@ -22,6 +22,7 @@ const char *citron_device_name(Compute *c);
 void citron_dispatch(Compute *c, const uint32_t params[4], uint32_t groups);
 void citron_record_grid(Compute *c, uint32_t kernel, const uint32_t params[16], uint32_t groups, uint32_t batch, uint32_t depth);
 void citron_record_grid_unjoined(Compute *c, uint32_t kernel, const uint32_t params[16], uint32_t groups, uint32_t batch, uint32_t depth);
+void citron_record_helper_grid(Compute *c, uint32_t kernel, const uint32_t params[16], uint32_t groups);
 void citron_record(Compute *c, uint32_t kernel, const uint32_t params[16], uint32_t groups);
 int citron_upload(Compute *c);
 int citron_upload_region(Compute *c, Compute *owner, uint32_t offset);

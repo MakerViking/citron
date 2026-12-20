@@ -48,6 +48,11 @@ build/tile_prompt.spv: shaders/tile_matvec.comp | build
 
 build/attention_tile.spv build/prepare.spv: shaders/token_dispatch.glsl
 
+all: build/weight_prefetch.spv
+
+build/weight_prefetch.spv: shaders/weight_prefetch.comp | build
+	glslc --target-env=vulkan1.3 -O $< -o $@
+
 all: build/prompt_attention.spv
 
 build/prompt_attention.spv: shaders/prompt_attention.comp | build
@@ -310,7 +315,7 @@ WORKSPACE_SHADERS = $(SELECT_STAGES) attention_tile attention_tile_prompt attent
     qwen4_sparse_value qwen4_sparse_end qwen4_sparse_matrix qwen4_sparse_gated qwen4_sparse_matrix_end qwen4_sparse_dot4 qwen4_sparse_dot4_split qwen4_mixer_down qwen4_recurrent_pack qwen4_dense_wmma qwen4_backbone_wmma qwen4_hc_wmma qwen4_small_wmma qwen4_routed_wmma $(VERIFY_FFN) qwen4_ffn_input qwen4_ffn_gate qwen4_ffn_down qwen4_norm_decode qwen4_norm_scalar qwen4_delta_scalar \
     qwen4_verify_delta qwen4_delta_commit qwen4_attention_prompt $(VERIFY_TILES) qwen4_expert_prompt qwen4_expert_tile4 qwen4_expert_tile16 \
     qwen4_mix_q8 qwen4_cutoff qwen4_iq4_matrix_prompt qwen4_q8_matrix_prompt qwen4_routed16_prompt qwen4_projection32_prompt qwen4_projection5_prompt qwen4_panel2_butterfly qwen4_panel2_pair_butterfly qwen4_panel4_butterfly qwen4_panel1_butterfly8 qwen4_panel1_butterfly16 qwen4_hc_mix_butterfly \
-    qwen4_quantize_prompt qwen4_silu_quantize_prompt qwen4_ple_conv_prompt qwen4_segment_sort
+    qwen4_quantize_prompt qwen4_silu_quantize_prompt qwen4_ple_conv_prompt qwen4_segment_sort weight_prefetch
 all: $(addprefix build/workspace/,$(addsuffix .spv,$(WORKSPACE_SHADERS)))
 
 PROMPT_OPERANDS = qwen4_router_prompt qwen4_router8_prompt qwen4_router16_prompt qwen4_half_planes_prompt
